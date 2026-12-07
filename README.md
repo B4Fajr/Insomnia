@@ -186,7 +186,7 @@ watch, and read `~/Library/Logs/Insomnia/insomnia.log` afterward.
 
 ## iPhone widget
 
-This fork adds an optional iPhone Home Screen widget. See how much time is left, or tap **+** and **−** to change the timer by an hour. It works over Tailscale, so your iPhone doesn’t have to be on the same Wi-Fi as your Mac.
+Control your Insomnia timer from your iPhone Home Screen. Tap **↻** to refresh, **+** to add an hour, or **−** to subtract an hour. It works over Wi-Fi or cellular without a VPN. Your Mac connects out to your own relay, so there’s no router port to open.
 
 <img src="extras/ios-widget/widget-preview.jpg" alt="Insomnia iPhone widget in use" width="235">
 

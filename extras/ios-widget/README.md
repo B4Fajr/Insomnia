@@ -1,35 +1,51 @@
-# iPhone widget
+# Insomnia iPhone widget
 
-See what’s left on your Insomnia timer and adjust it from your iPhone. The eye opens when a session is active and closes at zero.
+See how much time is left without opening your Mac. The open eye means the session is active. The closed eye means it’s off.
 
-<img src="widget-preview.jpg" alt="iPhone widget with the open Insomnia eye, 5 hours and 48 minutes remaining, and refresh, plus, and minus buttons" width="260">
+- **↻** gets the latest time from the Mac.
+- **+** adds an hour to a running session, up to Insomnia’s normal limit.
+- **−** removes an hour. If less than an hour is left, the session ends.
 
-- **↻** Refresh.
-- **+** Add one hour to an active session.
-- **−** Take off one hour. At zero, Insomnia ends the session through its normal recovery process.
-
-The widget requests updates from iOS, but iOS decides when to run them. Tap **↻** if the display is stale. A Wi-Fi slash means the Mac couldn’t be reached, not that the timer ended.
+No VPN or port forwarding. The Mac connects out to a Cloudflare Worker over a secure WebSocket. The iPhone uses HTTPS. The Mac still has to be awake, online, and signed in. iOS decides when automatic refresh runs; use **↻** if you need the latest time now.
 
 ## Set it up
 
-1. Build and install **this fork** from source with `./scripts/install.sh`. Open Insomnia. The add-on needs the fork's `--session shorten` command, which isn't in the upstream build.
-2. Install [Tailscale](https://tailscale.com/download) on both devices and add them to the same private network. Keep your Mac awake and reachable. Copy both devices’ Tailscale IPv4 addresses.
-3. From the repo on your Mac, run:
+You’ll need a build from this fork, Node.js 22 or later on the Mac, a Cloudflare account with Workers and a `workers.dev` subdomain, and Scriptable on your iPhone with interactive widget buttons. The relay uses a [SQLite Durable Object](https://developers.cloudflare.com/durable-objects/platform/pricing/), which is available on the Workers Free plan.
+
+1. Install Insomnia from this fork and open it once. From the repo root:
 
    ```sh
-   python3 extras/ios-widget/setup.py MAC_TAILSCALE_IP IPHONE_TAILSCALE_IP
+   cd extras/ios-widget
+   npm ci
+   npx wrangler@4 login
    ```
 
-4. Install [Scriptable](https://apps.apple.com/app/scriptable/id1405459188) on your iPhone. Create a script and paste [Insomnia Timer.js](Insomnia%20Timer.js). Replace the endpoint and key at the top with the values printed by setup. Run it once, then assign it to a small Scriptable widget on your Home Screen.
-5. Turn off Wi-Fi on your iPhone, leave Tailscale connected, and tap **↻** to test over cellular.
+2. Edit the `name` in `wrangler.toml` to a unique Worker name, then deploy. Copy the HTTPS URL Wrangler prints:
 
-## What the Mac runs
+   ```sh
+   npx wrangler@4 deploy
+   ```
 
-Setup installs a per-user background service. The service listens only on the Mac’s Tailscale address and requires a private key. Status is available to the configured iPhone or the Mac itself; only the configured iPhone can send timer actions. It accepts two fixed commands, not arbitrary shell input. Don’t expose the service with port forwarding or Tailscale Funnel. Don’t commit your key.
+3. Set up the Mac agent, upload its two access keys as Worker secrets, and start the agent:
 
-To remove the bridge, unload it and remove its LaunchAgent. This does not remove Insomnia:
+   ```sh
+   node setup.mjs https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev
+   node setup.mjs --secrets | npx wrangler@4 secret bulk
+   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.insomnia.widget-relay.plist"
+   ```
 
-```sh
-launchctl bootout "gui/$(id -u)/app.insomnia.ios-widget"
-rm "$HOME/Library/LaunchAgents/app.insomnia.ios-widget.plist"
-```
+   If Insomnia isn’t in `/Applications`, pass its path as a second argument to `setup.mjs`, for example `"$HOME/Applications/Insomnia.app"`. The agent starts again at login.
+
+4. Copy the generated `Insomnia Timer Relay.js` from `~/Library/Application Support/Insomnia Relay/` into your iPhone’s **Scriptable** folder using Files. Long-press the Scriptable Home Screen widget, tap **Edit Widget**, and select **Insomnia Timer Relay**. Choose **Run Script** if presented with an interaction setting. Test **↻** with a session running.
+
+The generated script contains the phone access key. Keep it private. The repo contains templates, not a shared relay or private config. The Mac only accepts timer reads and fixed one-hour adjustments, not arbitrary commands.
+
+### Switching from the old setup
+
+Select the new script in the existing widget. After verifying it, you can unload the old widget bridge if nothing else uses it. You don’t need Tailscale for this version.
+
+### Troubleshooting
+
+- **Wi-Fi slash:** the Mac didn’t answer. Check that it’s awake and the relay agent is running. The widget may still display the last known countdown.
+- **No controls:** use a Scriptable build with interactive widget button support.
+- **No time change after a tap:** tap **↻** first to see whether the request landed before retrying.

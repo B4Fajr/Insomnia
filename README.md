@@ -19,6 +19,7 @@
   <a href="https://getinsomnia.app"><strong>Website</strong></a> ·
   <a href="#install"><strong>Install</strong></a> ·
   <a href="#using-it"><strong>Using it</strong></a> ·
+  <a href="#iphone-widget"><strong>iPhone widget</strong></a> ·
   <a href="#what-happens-when-the-lid-closes"><strong>Lid close</strong></a> ·
   <a href="#how-recovery-works"><strong>Recovery</strong></a> ·
   <a href="SECURITY.md"><strong>Security</strong></a>
@@ -182,6 +183,14 @@ only work while the app runs.
 
 Before your first session, check Settings. Then run a short session you can
 watch, and read `~/Library/Logs/Insomnia/insomnia.log` afterward.
+
+## iPhone widget
+
+This fork adds an optional iPhone Home Screen widget. See how much time is left, or tap **+** and **−** to change the timer by an hour. It works over Tailscale, so your iPhone doesn’t have to be on the same Wi-Fi as your Mac.
+
+<img src="extras/ios-widget/widget-preview.jpg" alt="Insomnia iPhone widget in use" width="235">
+
+[Set up the iPhone widget](extras/ios-widget/README.md)
 
 ## What happens when the lid closes
 

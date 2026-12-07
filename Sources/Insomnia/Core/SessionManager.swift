@@ -1524,13 +1524,22 @@ final class SessionManager {
     /// Refused while an end is pending, as a start is: the end's retry
     /// would end the session the time was added to.
     func tryExtend(by extra: TimeInterval) async -> Bool {
+        await changeDeadline(by: extra, operation: "extend")
+    }
+
+    func tryShorten(by amount: TimeInterval) async -> Bool {
+        guard amount > 0, amount.isFinite else { return false }
+        return await changeDeadline(by: -amount, operation: "shorten")
+    }
+
+    private func changeDeadline(by extra: TimeInterval, operation: String) async -> Bool {
         guard session != nil else { return false }
         guard pendingEnd == nil else {
             fail(Self.extendEndPendingRefusal)
             return false
         }
         let ticket = endTicket
-        let extended = await exclusive("extend") { await self.performExtend(by: extra, ticket: ticket) }
+        let extended = await exclusive(operation) { await self.performExtend(by: extra, ticket: ticket) }
         if case .success(true) = extended { return true }
         return false
     }
@@ -1544,7 +1553,10 @@ final class SessionManager {
             fail(Self.extendEndPendingRefusal)
             return false
         }
-        let updated = SessionMath.extended(current, by: extra, now: clock(), maxDuration: config.maxDuration)
+        let now = clock()
+        let updated = extra < 0
+            ? SessionMath.shortened(current, by: -extra, now: now)
+            : SessionMath.extended(current, by: extra, now: now, maxDuration: config.maxDuration)
         // The agent enforces whatever deadline is on disk; confirm it is
         // still loaded before moving that deadline out.
         do {
@@ -1565,13 +1577,14 @@ final class SessionManager {
         }
         session = updated
         lastError = nil
-        Log.info("session extended by \(Int(extra))s until \(iso(updated.endsAt))")
+        Log.info("session deadline adjusted by \(Int(extra))s to \(iso(updated.endsAt))")
         await armDeadline(updated.endsAt)
         syncScreenAwake()
         // The cap is now + maxDuration, so at the cap the end only creeps out
         // by the time since the last extend, and after a lower maxDuration
         // it moves earlier. Neither is an extension to report. A request is
         // at least a second, so a real one moves the end that far.
+        if extra < 0 { return updated.endsAt < current.endsAt }
         return updated.endsAt.timeIntervalSince(current.endsAt) >= 1
     }
 

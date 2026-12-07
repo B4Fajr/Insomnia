@@ -48,11 +48,11 @@ final class SessionCommandTests: XCTestCase {
     // MARK: Request format
 
     func testCommandsRoundTripThroughTheirText() {
-        let commands: [SessionCommand] = [.start(seconds: 7200), .extend(seconds: 600), .end]
+        let commands: [SessionCommand] = [.start(seconds: 7200), .extend(seconds: 600), .shorten(seconds: 3600), .end]
         for command in commands {
             XCTAssertEqual(SessionCommand(text: command.text), command, command.text)
         }
-        XCTAssertEqual(commands.map(\.text), ["start 7200", "extend 600", "end"])
+        XCTAssertEqual(commands.map(\.text), ["start 7200", "extend 600", "shorten 3600", "end"])
     }
 
     func testMalformedCommandsAreRefused() {
@@ -104,6 +104,24 @@ final class SessionCommandTests: XCTestCase {
         XCTAssertEqual(extendNothing, "no session is running")
         let endNothing = await m.run(.end)
         XCTAssertNil(endNothing, "ending with no session is already done")
+    }
+
+    func testShortenClampsToZero() async throws {
+        let m = h.makeManager()
+        let started = await m.run(.start(seconds: 7200))
+        XCTAssertNil(started)
+        let shortened = await m.run(.shorten(seconds: 3600))
+        XCTAssertNil(shortened)
+        XCTAssertEqual(try h.store.loadSession()?.endsAt, h.clock.now.addingTimeInterval(3600))
+        let zeroed = await m.run(.shorten(seconds: 7200))
+        XCTAssertNil(zeroed)
+        if let persisted = try h.store.loadSession() {
+            XCTAssertEqual(persisted.remaining(at: h.clock.now), 0)
+        }
+        _ = await m.end(reason: .user)
+        let alreadyInactive = await m.run(.shorten(seconds: 3600))
+        XCTAssertNil(alreadyInactive)
+        XCTAssertNil(try h.store.loadSession())
     }
 
     /// At the cap an extension moves nothing, so the command line hears

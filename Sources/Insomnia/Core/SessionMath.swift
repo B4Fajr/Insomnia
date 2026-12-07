@@ -36,6 +36,16 @@ enum SessionMath {
         return s
     }
 
+    /// Move the deadline earlier without a negative remaining duration.
+    /// An already expired session stays expired.
+    static func shortened(_ session: Session, by amount: TimeInterval, now: Date) -> Session {
+        let end = min(session.endsAt, max(now, session.endsAt.addingTimeInterval(-max(0, amount))))
+        var result = session
+        result.extensions.append(end.timeIntervalSince(session.endsAt))
+        result.endsAt = end
+        return result
+    }
+
     /// Seconds from `now` to `endsAt`, floored at zero.
     static func remaining(until endsAt: Date, at now: Date) -> TimeInterval {
         max(endsAt.timeIntervalSince(now), 0)

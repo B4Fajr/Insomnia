@@ -9,6 +9,7 @@ import Foundation
 enum SessionCommand: Equatable, Sendable {
     case start(seconds: Int)
     case extend(seconds: Int)
+    case shorten(seconds: Int)
     case end
 
     static let alreadyRunning = "a session is already running; use extend"
@@ -27,6 +28,7 @@ enum SessionCommand: Equatable, Sendable {
         switch words[0] {
         case "start": self = .start(seconds: seconds)
         case "extend": self = .extend(seconds: seconds)
+        case "shorten": self = .shorten(seconds: seconds)
         default: return nil
         }
     }
@@ -35,6 +37,7 @@ enum SessionCommand: Equatable, Sendable {
         switch self {
         case let .start(seconds): "start \(seconds)"
         case let .extend(seconds): "extend \(seconds)"
+        case let .shorten(seconds): "shorten \(seconds)"
         case .end: "end"
         }
     }
@@ -96,6 +99,12 @@ extension SessionManager {
             if await tryExtend(by: TimeInterval(seconds)) { return nil }
             if session == nil { return "the session ended first" }
             return reason ?? "the session was not extended; it may already be as long as a session can be"
+        case let .shorten(seconds):
+            if session == nil { await waitForQueuedWork() }
+            // Already inactive is the requested floor; never start a session.
+            guard session != nil else { return nil }
+            if await tryShorten(by: TimeInterval(seconds)) || session == nil { return nil }
+            return reason ?? "the session was not shortened"
         case .end:
             // Always a real end, session or not: it abandons a start still
             // queued or in flight, and finishes an earlier end, a journal
@@ -198,7 +207,7 @@ final class SessionCommandWatcher {
                 continue
             }
             guard let command = SessionCommand(text: item.text) else {
-                Log.error("session command: ignoring \"\(item.text)\" (\(item.id)); expected start <seconds>, extend <seconds> or end")
+                Log.error("session command: ignoring \"\(item.text)\" (\(item.id)); expected start <seconds>, extend <seconds>, shorten <seconds> or end")
                 continue
             }
             onRequest?(SessionRequest(command: command, id: item.id))
@@ -241,7 +250,7 @@ final class SessionCommandWatcher {
     }
 }
 
-/// `Insomnia --session start <seconds> | extend <seconds> | end | status`.
+/// `Insomnia --session start <seconds> | extend <seconds> | shorten <seconds> | end | status`.
 /// One-shot mode for scripts and agents. It drives the running menu bar app
 /// and changes nothing itself, so the session it starts is the one the menu
 /// bar counts down, ends from the menu like any other, and keeps the
@@ -259,7 +268,7 @@ enum SessionCommandLine {
     /// `InsomniaSessionCommandVersion` in Resources/Info.plist. A script
     /// that may meet an older build reads it before running the binary,
     /// because a build without this mode opens the menu bar app instead.
-    static let version = 1
+    static let version = 2
     /// EX_USAGE from sysexits(3).
     static let usageStatus: Int32 = 64
     /// How long a running app has to take the request before the command
@@ -310,7 +319,7 @@ enum SessionCommandLine {
             }
         }
         guard let command = SessionCommand(text: words.joined(separator: " ")), SessionCommand.isRequestID(id) else {
-            return Output(lines: ["usage: Insomnia --session start <seconds> | extend <seconds> | end | status"], status: usageStatus)
+            return Output(lines: ["usage: Insomnia --session start <seconds> | extend <seconds> | shorten <seconds> | end | status"], status: usageStatus)
         }
 
         let request = paths.sessionCommandRequest(id)

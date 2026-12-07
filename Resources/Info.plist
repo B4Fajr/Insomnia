@@ -37,7 +37,7 @@
 	<key>InsomniaResumeFrozenVersion</key>
 	<integer>1</integer>
 	<key>InsomniaSessionCommandVersion</key>
-	<integer>1</integer>
+	<integer>2</integer>
 	<key>InsomniaBackstopCommand</key>
 	<string>--backstop</string>
 	<key>NSHumanReadableCopyright</key>

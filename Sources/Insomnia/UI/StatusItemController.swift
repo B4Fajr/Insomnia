@@ -1,630 +1,272 @@
 import AppKit
 import SwiftUI
 
-/// Owns the NSStatusItem and drives every state change of the menu bar UI.
-///
-/// The status bar button hosts a SwiftUI view and the item's length is
-/// written once to whatever that view fits into (`StatusWidthWriter`); there is no
-/// popover, so the status item is the whole interface apart from a
-/// right-click NSMenu.
-/// Keyboard input never reaches a text field inside a status bar window, so
-/// a local key monitor routes digits / Tab / Enter / Esc / Delete to the
-/// focused pill while the pills are open.
 @MainActor
-final class StatusItemController: NSObject {
-    /// Builds the width writer over `apply` (which sets the item's length);
-    /// tests inject one that records every write.
-    typealias WidthWriterFactory = @MainActor (_ apply: @escaping (CGFloat) -> Void) -> StatusWidthWriter
+final class StatusItemController: NSObject, NSPopoverDelegate {
+    static let autosaveName = "insomnia.status"
 
     let manager: SessionManager
     let status: any StatusSource
     let model = MenuBarModel()
-    let reminder = ReminderScheduler()
-    /// Opens the settings window. Injected because the window is owned by the
-    /// app delegate, which outlives any one status item.
-    private let showSettings: () -> Void
-    private let makeWidthWriter: WidthWriterFactory?
 
+    private let reminder = ReminderScheduler()
     private let statusItem: NSStatusItem
-    private var hostingView: StatusHostingView?
+    private let showSettings: () -> Void
+    private let editor = TimerDurationViewController()
+    private let popover = NSPopover()
+    private var host: StatusHostingView?
     private var widthWriter: StatusWidthWriter?
+    private var holdTimer: Timer?
+    private var startupTick: Timer?
+    private var operationGeneration = 0
 
-    private var keyMonitor: Any?
-    private var localMouseMonitor: Any?
-    private var globalMouseMonitor: Any?
-    /// Holds keyboard focus while the pills are open; see `KeyCatcherPanel`.
-    private var keyCatcher: KeyCatcherPanel?
-    /// 1 Hz redraw of the projected countdown while a start is pending, so
-    /// it does not sit frozen for the seconds the recovery agent and pmset
-    /// take and then jump on confirmation.
-    private var pendingTick: Timer?
-    var pendingTickArmed: Bool { pendingTick != nil }
-    /// Invalidates in-flight stagger steps when expand/collapse interleave.
-    private var stageGeneration = 0
-    /// Identifies the run whose completion is allowed to touch the UI. The
-    /// manager answers in order, so an older completion can land while a
-    /// newer run is still pending (extend, then extend again through the
-    /// countdown); it must not clear what the newer one is showing.
-    private var startGeneration = 0
-    /// The width the status item is heading for.
-    private(set) var widthTarget: CGFloat = 0
-    /// How many times the width target has changed. The layout is meant to
-    /// change once per open and once per close; tests pin that.
-    private(set) var widthTargetChangeCount = 0
-    /// The width the hosting view is laid out at (the widest content it has held).
-    var hostWidth: CGFloat { hostingView?.frame.width ?? 0 }
-
-    /// Autosave name so macOS remembers where the user drags the item.
-    static let autosaveName = "insomnia.status"
-
-    init(
-        manager: SessionManager,
-        status: any StatusSource,
-        showSettings: @escaping () -> Void,
-        makeWidthWriter: WidthWriterFactory? = nil
-    ) {
+    init(manager: SessionManager, status: any StatusSource, showSettings: @escaping () -> Void) {
         self.manager = manager
         self.status = status
         self.showSettings = showSettings
-        self.makeWidthWriter = makeWidthWriter
         Self.seedPreferredPositionIfNeeded()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.autosaveName = Self.autosaveName
         statusItem.behavior = [.terminationOnRemoval]
         super.init()
-        installHostingView()
-        observeManager()
-    }
 
-    // MARK: Status item
-
-    /// New status items are appended at the left of the existing group. On a
-    /// crowded menu bar (notch Macs) that lands in the hidden overflow, so the
-    /// item exists but is never seen. Seed a position near the right end the
-    /// first time only; after that macOS keeps whatever the user drags to.
-    static func seedPreferredPositionIfNeeded(defaults: UserDefaults = .standard) {
-        let key = "NSStatusItem Preferred Position \(autosaveName)"
-        guard defaults.object(forKey: key) == nil else { return }
-        defaults.set(40, forKey: key)
-    }
-
-    private func installHostingView() {
-        guard let button = statusItem.button else { return }
-        let apply: (CGFloat) -> Void = { [statusItem] width in statusItem.length = width }
-        widthWriter = makeWidthWriter?(apply) ?? StatusWidthWriter(apply: apply)
-        let root = StatusRootView(
-            model: model,
-            manager: manager,
-            onTapIcon: { [weak self] in self?.iconTapped() },
-            onTapPill: { [weak self] field in self?.focus(field) },
-            onTapCountdown: { [weak self] in self?.customExtend() },
-            onWidthChange: { [weak self] w in self?.widthChanged(w) }
-        )
-        let host = Self.makeHostingView(root)
-        host.onRightMouseDown = { [weak self] in self?.showMenu() }
-        host.translatesAutoresizingMaskIntoConstraints = true
-        // The height follows the button; the width is set from the layout
-        // (`retargetWidth`) and never from the button, whose width is the
-        // item's length: the content is laid out once at its own width,
-        // anchored at the leading edge, and the item's window reveals or
-        // clips it.
-        host.autoresizingMask = [.height]
-        host.frame = NSRect(x: 0, y: 0, width: 0, height: button.bounds.height)
-        button.addSubview(host)
-        button.title = ""
-        button.image = nil
-        // SwiftUI handles the clicks; the cell must not paint a highlight.
-        (button.cell as? NSButtonCell)?.highlightsBy = []
-        hostingView = host
-        // The layout may already have reported through `onGeometryChange`
-        // while the host was measured above, before `hostingView` was set,
-        // in which case `retargetWidth` treats the fitting width as a
-        // repeat and never grows the frame: size the host here.
-        host.frame.size.width = max(widthTarget, host.fittingSize.width.rounded(.up), 24)
-        widthChanged(host.fittingSize.width)
-        logFrames("installed")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.logFrames("after 1s") }
-    }
-
-    /// Centralizes the AppKit/SwiftUI boundary so its sizing contract can be
-    /// regression-tested independently of a live menu bar.
-    static func makeHostingView(_ root: StatusRootView) -> StatusHostingView {
-        let host = StatusHostingView(rootView: root)
-        host.sizingOptions = [.intrinsicContentSize]
-        return host
-    }
-
-    /// Where the item sits on screen; used to find it for screenshots.
-    func logFrames(_ tag: String) {
-        guard let button, let host = hostingView else { return }
-        let win = button.window.map { NSStringFromRect($0.frame) } ?? "?"
-        Log.info("status item \(tag): window \(win) button \(NSStringFromRect(button.frame)) host \(NSStringFromRect(host.frame)) fitting \(NSStringFromSize(host.fittingSize)) length \(statusItem.length)")
-        if let window = button.window, let screen = window.screen {
-            let safe = screen.safeAreaInsets
-            Log.info("status item \(tag): visible \(window.isVisible) alpha \(window.alphaValue) occlusion \(window.occlusionState.rawValue) screen \(screen.localizedName) \(NSStringFromRect(screen.frame)) safe {\(safe.top),\(safe.left),\(safe.bottom),\(safe.right)} button hidden \(button.isHidden) alpha \(button.alphaValue) host hidden \(host.isHidden) alpha \(host.alphaValue)")
-        }
-    }
-
-    /// The layout reported a new width: send the item to it.
-    private func widthChanged(_ width: CGFloat) {
-        retargetWidth(width)
-    }
-
-    /// Set the item's length to `width`, once; a repeat of the current
-    /// target is ignored. The host only ever grows: it is laid out at the
-    /// widest content it has held, so content on its way out always has
-    /// room to finish its transition when the length narrows over it.
-    private func retargetWidth(_ width: CGFloat) {
-        let w = max(width.rounded(.up), 24)
-        guard w != widthTarget else { return }
-        widthTarget = w
-        widthTargetChangeCount += 1
-        if let host = hostingView, host.frame.width < w {
-            host.frame.size.width = w
-        }
-        widthWriter?.write(w)
-    }
-
-    /// Take the pills away and land on `landing()`'s layout, read when the
-    /// last pill has gone: the session can end, or a pending start be
-    /// confirmed, in that window.
-    ///
-    /// The pills fold shut towards the eye with their stagger
-    /// (`pillsCollapsing` picks that shape over the in-place retract), the
-    /// slots leave once the last has gone, and the length is written when
-    /// the layout reports that, never before, so it does not cut across
-    /// collapsing content. Outside any animation: the flag only changes how
-    /// a hidden pill is drawn, and a pill still hidden here (Esc during the
-    /// open stagger) is at zero opacity.
-    private func retract(landing: @escaping @MainActor () -> MenuBarModel.Phase) {
-        model.pillsCollapsing = true
-        stagePills(to: 0) { [weak self] in
+        popover.contentViewController = editor
+        popover.behavior = .transient
+        popover.animates = false
+        popover.delegate = self
+        editor.onSet = { [weak self] duration in
             guard let self else { return }
-            // Outside any animation: the slots and the error label leave
-            // and the phase changes in one relayout; the countdown, if
-            // any, runs its own transition. The collapse ends with the
-            // slots, in the same step, so no hidden pill is ever drawn
-            // in the retract shape.
-            self.model.pillsCollapsing = false
-            self.model.slotsPresent = false
-            self.model.startError = nil
-            self.model.phase = landing()
+            self.run(duration: duration, retryText: self.editor.text)
         }
+        editor.onCancel = { [weak self] in self?.popover.close() }
+        installButton()
+        sessionChanged()
+        observeSession()
     }
 
-    private var button: NSStatusBarButton? { statusItem.button }
+    private static func seedPreferredPositionIfNeeded() {
+        let defaults = UserDefaults.standard
+        let key = "NSStatusItem Preferred Position \(autosaveName)"
+        if defaults.object(forKey: key) == nil { defaults.set(40, forKey: key) }
+    }
 
-    private var reduceMotion: Bool { Motion.reduceMotion }
+    private func installButton() {
+        guard let button = statusItem.button else { return }
+        widthWriter = StatusWidthWriter { [statusItem] in statusItem.length = $0 }
+        let view = StatusHostingView(rootView: StatusRootView(
+            model: model, manager: manager, onWidthChange: { [weak self] in self?.setWidth($0) }
+        ))
+        view.sizingOptions = [.intrinsicContentSize]
+        view.autoresizingMask = [.height]
+        view.frame = NSRect(origin: .zero, size: NSSize(width: 0, height: button.bounds.height))
+        button.addSubview(view)
+        host = view
+        setWidth(view.fittingSize.width)
 
-    // MARK: Manager observation
+        // Both icon and countdown share AppKit's native action. The hosting
+        // view never tries to recognize reconstructed down/up gestures.
+        button.target = self
+        button.action = #selector(buttonPressed(_:))
+        button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        (button.cell as? NSButtonCell)?.highlightsBy = []
+        button.setAccessibilityLabel("Insomnia")
+    }
 
-    /// Sessions can start or end without the UI (reconcile at launch, the
-    /// deadline timer, the battery floor). Keep the phase and the reminder
-    /// in step with the manager.
-    private func observeManager() {
+    private func setWidth(_ width: CGFloat) {
+        let rounded = max(24, width.rounded(.up))
+        if let host, host.frame.width != rounded { host.frame.size.width = rounded }
+        widthWriter?.write(rounded)
+    }
+
+    private func observeSession() {
         withObservationTracking {
             _ = manager.session
         } onChange: { [weak self] in
             Task { @MainActor in
-                guard let self else { return }
-                self.managerChanged()
-                self.observeManager()
+                self?.sessionChanged()
+                self?.observeSession()
             }
         }
     }
 
-    private func managerChanged() {
+    private func sessionChanged() {
         reminder.sync(endsAt: manager.session?.endsAt)
-        if let next = Self.phase(forActive: manager.isActive, phase: model.phase) {
-            switch next {
-            case .idle, .running:
-                // Outside any animation: the phase changes the layout, whose
-                // new width the status item then heads for. What comes and
-                // goes with it (the countdown) runs its own transition.
-                stopPendingTick()
-                // The session can land a hop before its countdown text does;
-                // the projection stays up until the live text is there to
-                // replace it (the run's completion clears it otherwise).
-                if !manager.countdownText.isEmpty {
-                    model.pendingCountdown = nil
-                    model.pendingProjection = nil
-                }
-                model.phase = next
-            case .entering, .starting:
-                // Only the mode of the open pills changes, so nothing to animate.
-                model.phase = next
-            }
+        if !manager.isActive { stopHold() }
+        if popover.isShown {
+            editor.setLimits(defaultDuration: defaultDuration, maximum: manager.config.maxDuration)
         }
-    }
-
-    /// The phase a manager-side change puts the UI in, or nil to leave it
-    /// alone. Pure so the transitions can be checked without a status item.
-    static func phase(forActive active: Bool, phase: MenuBarModel.Phase) -> MenuBarModel.Phase? {
-        switch (active, phase) {
-        case (true, .idle), (true, .starting):
-            // A pending start is confirmed the moment the session lands. A
-            // start that stays inactive is the controller's to report: the
-            // manager does not change under a refusal.
-            .running
-        case (false, .running):
-            .idle
-        case (false, .entering(.extend)):
-            // The session ended under the extend pills: they now start a new one.
-            .entering(.start)
-        case (true, .entering(.start)):
-            // A session came up while the start pills were open (the user
-            // reopened them before the start finished): they now extend it.
-            .entering(.extend)
-        default:
-            nil
+        let active = manager.isActive
+        let add = NSAccessibilityCustomAction(name: active ? "Add one hour" : "Start a one-hour timer") { [weak self] in
+            self?.run(duration: 3600)
+            return self != nil
         }
-    }
-
-    // MARK: Clicks
-
-    func iconTapped() {
-        model.iconBounce += 1
-        switch model.phase {
-        case .idle:
-            expand(mode: .start)
-        case let .entering(mode):
-            if model.pillsCollapsing {
-                // A close is in flight (Esc, a click away): the phase is
-                // still `.entering` but the pills are folding and the key
-                // catcher is gone, so there is nothing to commit and nothing
-                // more to collapse. The click brings the pills back.
-                expand(mode: mode)
-            } else if model.input.total != nil {
-                commit()
-            } else {
-                collapse()
-            }
-        case .starting:
-            // Nothing to act on until the manager answers.
-            break
-        case .running:
-            customExtend()
+        let end = NSAccessibilityCustomAction(name: "End session") { [weak self] in
+            self?.endSession()
+            return self != nil
         }
+        statusItem.button?.setAccessibilityCustomActions(active ? [add, end] : [add])
+        statusItem.button?.toolTip = active ? "+ adds one hour. Hold × to end." : "+ starts a one-hour timer."
     }
 
-    // MARK: Expand / collapse
-
-    func expand(mode: MenuBarModel.Mode) {
-        // Reopened under a fold (the generation bump in `stagePills` drops
-        // its landing): end the fold first, before any state below can
-        // change the layout. Clearing the error label, say, can make the
-        // hosting view lay out and report at once, and that report is
-        // written; it must not land under a fold still flagged. A pill
-        // still on its way to the eye slides back to its slot on the
-        // collapse curve while the stagger brings it up; animated, so it
-        // is not seen jumping back.
-        endFoldIfAny()
-        model.input = DurationInput()
-        model.focused = .hours
-        model.focusVisible = false
-        stopPendingTick()
-        model.pendingCountdown = nil
-        model.pendingProjection = nil
-        model.startError = nil
-        // Layout next, outside any animation: the three slots arrive at once
-        // and the status item widens to them. The content staggers in
-        // meanwhile.
-        model.phase = .entering(mode)
-        model.slotsPresent = true
-        stagePills(to: DurationInput.Field.allCases.count)
-        installMonitors()
-    }
-
-    /// Ends a fold in flight on the collapse curve, so a pill caught
-    /// mid-travel slides back to its slot rather than jumping there.
-    /// Must run before any layout-affecting state changes: the hosting
-    /// view can lay out and report synchronously, and a width write under
-    /// `pillsCollapsing` is the cut across moving content the design
-    /// forbids.
-    private func endFoldIfAny() {
-        guard model.pillsCollapsing else { return }
-        withAnimation(Motion.collapse(reduceMotion: reduceMotion)) {
-            model.pillsCollapsing = false
-        }
-    }
-
-    /// Collapse to idle, or back to the countdown when a session is running.
-    func collapse() {
-        guard model.phase.isEntering else { return }
-        removeMonitors()
-        withAnimation(Motion.base(reduceMotion: reduceMotion)) {
-            model.focusVisible = false
-        }
-        // The session is read at landing, not now: the pills take a moment
-        // to leave and the session can end (or a restored one can land) in
-        // that window, which would make a target captured up front install
-        // a countdown for a session that is already over.
-        retract { [manager] in Self.collapseTarget(sessionActive: manager.isActive) }
-    }
-
-    /// Where the pills land when dismissed. A live session always goes back
-    /// to its countdown, whichever mode the pills were opened in: start-mode
-    /// pills can outlive the start they were typed into.
-    static func collapseTarget(sessionActive: Bool) -> MenuBarModel.Phase {
-        sessionActive ? .running : .idle
-    }
-
-    /// Step `visiblePills` towards `target`, one pill per `Motion.stagger`.
-    private func stagePills(to target: Int, completion: (() -> Void)? = nil) {
-        stageGeneration += 1
-        // Read once for the whole stage: a Reduce Motion change mid-fold
-        // must not shorten the settle under a pill still on the long curve.
-        let reduceMotion = self.reduceMotion
-        let generation = stageGeneration
-        let current = model.visiblePills
-        let steps: [Int] = current < target ? Array((current + 1)...target) : Array((target..<current).reversed())
-        guard !steps.isEmpty else {
-            if target == 0 {
-                // Already retracted, so a retract is settling (Esc, then a
-                // click on the mark): the generation bump above just cancelled
-                // its completion, and the last pill may still be fading. Wait
-                // the settle out again rather than snap under it.
-                let settle = Motion.retractSettle(reduceMotion: reduceMotion)
-                DispatchQueue.main.asyncAfter(deadline: .now() + settle) { [weak self] in
-                    guard let self, self.stageGeneration == generation else { return }
-                    completion?()
-                }
-            } else {
-                // Already shown: just breathe the focus glow in.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                    guard let self, self.stageGeneration == generation else { return }
-                    withAnimation(Motion.base(reduceMotion: reduceMotion)) {
-                        self.model.focusVisible = true
-                    }
-                }
-                completion?()
-            }
+    @objc private func buttonPressed(_ button: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseDown || event?.modifierFlags.contains(.control) == true {
+            showMenu()
             return
         }
-        let count = steps.count
-        // Staging to zero is the close: each pill leaves on the
-        // collapse curve (fixed duration, so the settle below is exact)
-        // rather than the base spring the open uses.
-        let animation = target == 0 ? Motion.collapse(reduceMotion: reduceMotion) : Motion.base(reduceMotion: reduceMotion)
-        for (i, value) in steps.enumerated() {
-            let delay = Motion.staggerDelay(index: i, count: count, reversed: false, reduceMotion: reduceMotion)
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.stageGeneration == generation else { return }
-                withAnimation(animation) {
-                    self.model.visiblePills = value
-                }
-                if i == count - 1 {
-                    if target > 0 {
-                        // Let the last pill land, then breathe the focus glow in.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                            guard let self, self.stageGeneration == generation else { return }
-                            withAnimation(Motion.base(reduceMotion: reduceMotion)) {
-                                self.model.focusVisible = true
-                            }
-                        }
-                        completion?()
-                    } else {
-                        // The completion takes the slots out of the layout:
-                        // wait for the last pill's collapse curve to have
-                        // run out (`retractSettle` covers it, plus a frame)
-                        // so nothing visible is removed.
-                        let settle = Motion.retractSettle(reduceMotion: reduceMotion)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + settle) { [weak self] in
-                            guard let self, self.stageGeneration == generation else { return }
-                            completion?()
-                        }
-                    }
-                }
-            }
+        guard event?.type == .leftMouseDown else {
+            toggleEditor()
+            return
+        }
+        switch actionUnderPointer(in: button, event: event) {
+        case .editor: toggleEditor()
+        case .addHour: run(duration: 3600)
+        case .holdToEnd: beginHold()
+        case nil: break
         }
     }
 
-    // MARK: Focus and typing
-
-    func focus(_ field: DurationInput.Field) {
-        guard model.phase.isEntering else { return }
-        withAnimation(Motion.snappy(reduceMotion: reduceMotion)) {
-            model.focused = field
-            model.focusVisible = true
-        }
-        model.focusBounce += 1
-    }
-
-    private func typeDigit(_ digit: Int) {
-        let field = model.focused
-        withAnimation(Motion.base(reduceMotion: reduceMotion)) {
-            if model.input.append(digit: digit, to: field) {
-                if !model.input.canAcceptDigit(in: field), field != .minutes {
-                    focusAfterTyping(field.next)
-                }
-            } else {
-                model.rejectBounce += 1
-            }
-        }
-    }
-
-    private func focusAfterTyping(_ field: DurationInput.Field) {
-        model.focused = field
-        model.focusBounce += 1
-    }
-
-    private func backspace() {
-        let field = model.focused
-        withAnimation(Motion.base(reduceMotion: reduceMotion)) {
-            if !model.input.backspace(field), field != .days {
-                model.focused = field.previous
-                model.focusBounce += 1
-            }
-        }
-    }
-
-    // MARK: Commit
-
-    /// Enter: start or extend with the typed value. With nothing typed it
-    /// starts the default preset; while extending it shakes instead.
-    func commit() {
-        guard case let .entering(mode) = model.phase else { return }
-        // Nothing to commit once the monitors are down: Enter has already
-        // been pressed (or Esc), and the slots are retracting.
-        guard keyCatcher != nil else { return }
-        switch MenuBarModel.commitAction(mode: mode, typed: model.input.total, defaultPreset: manager.config.defaultPreset) {
-        case let .run(duration):
-            run(mode: mode, duration: duration)
-        case .reject:
-            model.rejectBounce += 1
-        }
-    }
-
-    private func run(mode: MenuBarModel.Mode, duration: TimeInterval) {
-        removeMonitors()
-        startGeneration += 1
-        let generation = startGeneration
-        // On a retry after a refusal the label goes with the retry, not
-        // only with its success (UIStartupTests pins that), but it is hidden
-        // (`startErrorShown`), not cleared: its text keeps the label's room
-        // in the layout until the slots leave, so the bar is written once,
-        // then, and never under the folding pills.
-        let now = Date()
-        if mode == .extend, let s = manager.session {
-            // The session is live, so the countdown stays up. Project the
-            // session so the countdown already has the final shape while the
-            // manager catches up (pmset takes a moment).
-            let projected = SessionMath.extended(s, by: duration, now: now, maxDuration: manager.config.maxDuration)
-            model.pendingProjection = nil
-            model.pendingCountdown = SessionMath.formatCountdown(remaining: projected.remaining(at: now), shape: projected.countdownShape)
+    /// On macOS 27 the status-item relay places mouse events at the middle
+    /// of the window. Read the live pointer once to select the control.
+    private func actionUnderPointer(in button: NSStatusBarButton, event: NSEvent?) -> StatusQuickAction? {
+        guard let window = button.window else { return nil }
+        let windowPoint: NSPoint
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27, let event, event.window === window {
+            windowPoint = event.locationInWindow
         } else {
-            // No session yet: the manager has to arm the recovery agent and
-            // disable sleep first, and either can take seconds or refuse. Show
-            // the countdown the session will read the moment it is confirmed,
-            // ticking meanwhile while the phase stays pending.
-            let projection = MenuBarModel.projectedStart(now: now, duration: duration, maxDuration: manager.config.maxDuration)
-            model.pendingProjection = projection
-            model.pendingCountdown = projection.countdown(at: now)
+            windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
         }
-        // The phase flips now, outside any animation, so nothing can act on
-        // the pills again while they leave (and the eye starts opening);
-        // the slots stay in the layout until the last pill has gone, then
-        // leave in one relayout and the countdown scales in. Enter during
-        // the open stagger folds whatever is up.
-        model.phase = mode == .extend && manager.isActive ? .running : .starting
-        if model.phase == .starting { armPendingTick() } else { stopPendingTick() }
-        withAnimation(Motion.base(reduceMotion: reduceMotion)) {
-            model.focusVisible = false
+        return action(at: windowPoint, in: button)
+    }
+
+    private func action(at windowPoint: NSPoint, in button: NSStatusBarButton) -> StatusQuickAction? {
+        let point = button.convert(windowPoint, from: nil)
+        guard button.bounds.contains(point) else { return nil }
+        return StatusQuickAction.at(x: point.x, width: button.bounds.width, sessionActive: manager.isActive)
+    }
+
+    private var defaultDuration: TimeInterval? {
+        guard !manager.isActive else { return nil }
+        let preset = manager.config.defaultPreset
+        guard preset.isFinite, preset > 0 else { return nil }
+        return SessionMath.clamp(preset, maxDuration: manager.config.maxDuration)
+    }
+
+    private func toggleEditor() {
+        guard !model.starting else { return }
+        stopHold()
+        model.iconBounce += 1
+        if editor.isViewLoaded, editor.view.window?.isVisible == true {
+            popover.close()
+        } else {
+            showEditor()
         }
-        retract { [model] in model.phase }
+    }
+
+    private func showEditor(text: String = "", error: String? = nil) {
+        guard let button = statusItem.button else { return }
+        editor.prepare(text: text, defaultDuration: defaultDuration, maximum: manager.config.maxDuration, error: error)
+        popover.contentSize = editor.view.fittingSize
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    func popoverDidShow(_ notification: Notification) {
+        editor.focus()
+    }
+
+    private func run(duration: TimeInterval, retryText: String? = nil) {
+        guard !model.starting else { return }
+        stopHold()
+        popover.close()
+        operationGeneration += 1
+        let generation = operationGeneration
+        let session = manager.session
+        let now = Date()
+        let maxDuration = manager.config.maxDuration
+        let projected = session.map { SessionMath.extended($0, by: duration, now: now, maxDuration: maxDuration) }
+            ?? SessionMath.newSession(now: now, duration: duration, maxDuration: maxDuration)
+        model.starting = session == nil
+        showProjection(projected, at: now)
+        if model.starting { tickProjection(projected) }
 
         Task { @MainActor in
-            switch mode {
-            case .start: await manager.start(duration: duration)
-            case .extend: await manager.extend(by: duration)
-            }
-            guard generation == startGeneration else { return }
-            stopPendingTick()
+            if session == nil { await manager.start(duration: duration) }
+            else { await manager.extend(by: duration) }
+            guard operationGeneration == generation else { return }
+            startupTick?.invalidate()
+            startupTick = nil
             model.pendingCountdown = nil
-            model.pendingProjection = nil
-            if manager.isActive {
-                // Normally `managerChanged` has already done this; a session
-                // that was live before the start (extend, or a start refused
-                // as "already active") never changes and never fires it.
-                if model.phase == .starting {
-                    model.phase = .running
-                }
-            } else if model.phase == .starting {
-                // Start refused: bring the pills back with the value intact
-                // and say so. The full reason is in the right-click menu.
-                reopenAfterFailure(mode: .start)
+            model.starting = false
+            if session == nil, !manager.isActive, let error = manager.lastError {
+                let value = retryText ?? TimerDurationEntry.label(duration)
+                showEditor(text: value, error: error)
             }
         }
     }
 
-    /// Put the pills straight back, all at once. No stagger: the refusal can
-    /// arrive within the same frame the pills were retracting in, and
-    /// replaying the open sequence on top of that half-finished retract is
-    /// the churn the user sees as flicker. One animated retarget instead.
-    private func reopenAfterFailure(mode: MenuBarModel.Mode) {
-        let keep = model.input
-        // Cancels a close still in flight: its landing and any stagger
-        // work are dropped by the generation, and the fold ends now, on
-        // its own curve, before the layout below (the hosting view can lay
-        // out and report the label's width as soon as the error is set,
-        // and that report is written: it must not land under a fold still
-        // flagged; and a pill mid-travel slides back rather than jumping).
-        stageGeneration += 1
-        endFoldIfAny()
-        // Layout outside any animation (one relayout, whether the slots were
-        // still there or already gone), then the content springs back.
-        model.phase = .entering(mode)
-        model.slotsPresent = true
-        model.startError = MenuBarModel.startFailedText
-        withAnimation(Motion.base(reduceMotion: reduceMotion)) {
-            model.input = keep
-            model.visiblePills = DurationInput.Field.allCases.count
-            model.focusVisible = true
-        }
-        installMonitors()
+    private func showProjection(_ session: Session, at now: Date) {
+        let text = SessionMath.formatCountdown(remaining: session.remaining(at: now), shape: session.countdownShape)
+        if model.pendingCountdown != text { model.pendingCountdown = text }
     }
 
-    // MARK: Projected countdown
-
-    /// 1 Hz redraw of the projected countdown, aligned to whole wall-clock
-    /// seconds like the manager's live one. Runs only while the phase is
-    /// `.starting`; stopped on confirmation, refusal or reopening.
-    private func armPendingTick() {
-        stopPendingTick()
-        let first = SessionMath.nextSecondBoundary(after: Date())
-        let timer = Timer(fire: first, interval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshPendingCountdown() }
+    private func tickProjection(_ session: Session) {
+        let timer = Timer(fire: SessionMath.nextSecondBoundary(after: Date()), interval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.showProjection(session, at: Date()) }
         }
         timer.tolerance = 0.1
+        startupTick = timer
         RunLoop.main.add(timer, forMode: .common)
-        pendingTick = timer
     }
 
-    private func stopPendingTick() {
-        pendingTick?.invalidate()
-        pendingTick = nil
+    private func beginHold() {
+        guard manager.isActive, holdTimer == nil, model.endProgress < 1, NSEvent.pressedMouseButtons & 1 != 0 else { return }
+        popover.close()
+        let started = ProcessInfo.processInfo.systemUptime
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateHold(started: started) }
+        }
+        holdTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func refreshPendingCountdown() {
-        guard model.phase == .starting, let projection = model.pendingProjection else {
-            stopPendingTick()
+    private func updateHold(started: TimeInterval) {
+        guard let session = manager.session, NSEvent.pressedMouseButtons & 1 != 0,
+              let button = statusItem.button, let window = button.window,
+              action(at: window.convertPoint(fromScreen: NSEvent.mouseLocation), in: button) == .holdToEnd else {
+            stopHold()
             return
         }
-        let countdown = projection.countdown(at: Date())
-        if model.pendingCountdown != countdown { model.pendingCountdown = countdown }
+        let progress = StatusQuickAction.progress(elapsed: ProcessInfo.processInfo.systemUptime - started)
+        model.endProgress = progress
+        if progress == 1 {
+            holdTimer?.invalidate()
+            holdTimer = nil
+            // Let the completed ring draw before the countdown disappears.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                guard let self, manager.session?.startedAt == session.startedAt else { return }
+                endSession()
+            }
+        }
     }
 
-    // MARK: Session actions
-
-    /// Clicking the mark or the countdown while a session runs: reopen the
-    /// pills, this time to extend. Ignored while a start is still in flight.
-    func customExtend() {
-        guard manager.isActive else { return }
-        expand(mode: .extend)
+    private func stopHold() {
+        holdTimer?.invalidate()
+        holdTimer = nil
+        model.endProgress = 0
     }
 
-    // MARK: Right-click menu
-
-    /// Right-click (or ctrl-click) on the status item. Not assigned to
-    /// `statusItem.menu`, which would swallow the left click the pills need.
     private func showMenu() {
-        guard let button else { return }
-        // The lid, the battery and the watts are read right here, so the menu
-        // opens on what the machine is doing now. The SSID and the throttled
-        // browser list are whatever the last scan found: both have to be
-        // awaited, and an open NSMenu blocks the main actor, so there is no
-        // moment at which they could be filled into a menu that is already up.
-        // Kick that scan off anyway, for the next opening.
+        guard let button = statusItem.button else { return }
+        stopHold()
+        popover.close()
         status.refreshInstant()
         status.refreshOnDemand()
         let menu = StatusMenu.menu(
             menuItems(),
             target: self,
-            endSession: #selector(menuEndSession),
             toggleCharging: #selector(menuToggleCharging),
             settings: #selector(menuOpenSettings),
-            quit: #selector(menuQuit),
-            relaunchBrowser: #selector(menuRelaunchBrowser(_:))
+            quit: #selector(menuQuit)
         )
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
     }
@@ -648,15 +290,9 @@ final class StatusItemController: NSObject {
                 dockerPaused: status.dockerPaused,
                 lastGap: status.lastGap
             ),
-            throttledBrowsers: status.throttledBrowsers,
             error: manager.lastError,
             chargingAutomationEnabled: manager.config.startOnACPower
         )
-    }
-
-    @objc private func menuRelaunchBrowser(_ sender: NSMenuItem) {
-        guard let name = sender.representedObject as? String else { return }
-        status.relaunchUnthrottled(name)
     }
 
     @objc private func menuToggleCharging() {
@@ -667,270 +303,18 @@ final class StatusItemController: NSObject {
         NSApplication.shared.terminate(nil)
     }
 
-    @objc func menuEndSession() {
+    private func endSession() {
         guard manager.isActive else { return }
-        Task { @MainActor in
-            await manager.end(reason: .user)
-        }
+        stopHold()
+        Task { @MainActor in await manager.end(reason: .user) }
     }
 
     @objc private func menuOpenSettings() {
-        openSettings()
+        popover.close()
         showSettings()
     }
-
-    // MARK: Settings
-
-    private func openSettings() {
-        if model.phase.isEntering {
-            removeMonitors()
-            withAnimation(Motion.base(reduceMotion: reduceMotion)) {
-                model.focusVisible = false
-            }
-            retract { [manager] in Self.collapseTarget(sessionActive: manager.isActive) }
-        }
-    }
-
-    // MARK: Event monitors
-
-    private func installMonitors() {
-        removeMonitors()
-        // The key monitor below is local, so it only fires on events routed
-        // to a key window this app owns, which an accessory app with no
-        // window never has. The catcher panel is non-activating: making it
-        // key moves key status to it without activating this app, so the
-        // app in front stays frontmost and its windows keep their focus.
-        let panel = KeyCatcherPanel()
-        if let button { panel.move(toStatusButton: button) }
-        panel.makeKeyAndOrderFront(nil)
-        keyCatcher = panel
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            // Local monitors always run on the main thread.
-            let consumed = MainActor.assumeIsolated { self?.handleKey(event) ?? false }
-            return consumed ? nil : event
-        }
-        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
-            MainActor.assumeIsolated {
-                self?.handleLocalMouse(window: event.window)
-            }
-            return event
-        }
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
-            // Read now: by the time the task runs the pointer may have moved.
-            let point = NSEvent.mouseLocation
-            Task { @MainActor in
-                guard let self, !Self.isClickOnItem(at: point, itemFrame: self.button?.window?.frame) else { return }
-                self.collapse()
-            }
-        }
-    }
-
-    private func removeMonitors() {
-        if let m = keyMonitor { NSEvent.removeMonitor(m) }
-        if let m = localMouseMonitor { NSEvent.removeMonitor(m) }
-        if let m = globalMouseMonitor { NSEvent.removeMonitor(m) }
-        keyMonitor = nil
-        localMouseMonitor = nil
-        globalMouseMonitor = nil
-        keyCatcher?.orderOut(nil)
-        keyCatcher = nil
-    }
-
-    /// On macOS 27 a click on the status item reaches the global monitor as
-    /// well, so it would collapse the pills before a pill could take the
-    /// click. Only a click away from the item's window is a click away. On
-    /// macOS 26 the monitor never sees a click on the item, so this changes
-    /// nothing there.
-    static func isClickOnItem(at point: NSPoint, itemFrame: NSRect?) -> Bool {
-        itemFrame?.contains(point) ?? false
-    }
-
-    /// A click anywhere in this app that is not the status item collapses
-    /// the pills.
-    private func handleLocalMouse(window: NSWindow?) {
-        guard model.phase.isEntering else { return }
-        // The catcher panel ignores the mouse so it should never be reported
-        // here, but it is ours: it must not dismiss the pills either.
-        if let w = window, w === button?.window || w === keyCatcher { return }
-        collapse()
-    }
-
-    /// Returns true when the key was consumed.
-    private func handleKey(_ event: NSEvent) -> Bool {
-        guard model.phase.isEntering else { return false }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags.contains(.command) || flags.contains(.control) || flags.contains(.option) {
-            return false
-        }
-        switch event.keyCode {
-        case 53: // esc
-            collapse()
-            return true
-        case 36, 76: // return, keypad enter
-            commit()
-            return true
-        case 48: // tab
-            focus(flags.contains(.shift) ? model.focused.previous : model.focused.next)
-            return true
-        case 51, 117: // delete, forward delete
-            backspace()
-            return true
-        case 123: // left
-            focus(model.focused.previous)
-            return true
-        case 124: // right
-            focus(model.focused.next)
-            return true
-        default:
-            break
-        }
-        guard let chars = event.charactersIgnoringModifiers, chars.count == 1, let ch = chars.first else {
-            return false
-        }
-        if let digit = ch.wholeNumberValue, ch.isASCII {
-            typeDigit(digit)
-            return true
-        }
-        switch ch.lowercased() {
-        case "d": focus(.days); return true
-        case "h": focus(.hours); return true
-        case "m": focus(.minutes); return true
-        default:
-            // Swallow stray printable keys so nothing beeps while typing a time.
-            return ch.isLetter || ch.isPunctuation || ch == " "
-        }
-    }
-}
-
-/// The SwiftUI host covers the status bar button, so the right click has to
-/// be caught here rather than on the button. Ctrl-click is the same gesture
-/// on a one-button mouse.
-private struct EventBox: @unchecked Sendable {
-    let event: NSEvent?
-    init(_ event: NSEvent?) { self.event = event }
 }
 
 final class StatusHostingView: NSHostingView<StatusRootView> {
-    var onRightMouseDown: (() -> Void)?
-    /// Where the pointer really is, in the window's coordinates. A test
-    /// replaces it; the app reads the live pointer.
-    var pointerInWindow: (NSWindow) -> NSPoint = { $0.convertPoint(fromScreen: NSEvent.mouseLocation) }
-    /// Whether the left button is physically down right now.
-    var buttonIsDown: () -> Bool = { NSEvent.pressedMouseButtons & 1 != 0 }
-    /// The system's major version. A test replaces it.
-    var osMajorVersion = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-    private var pointerMonitor: Any?
-    private var releaseWatch: Timer?
-
-    /// On macOS 27 a click on a status item reaches the app with its location
-    /// at the middle of the item's window, wherever the pointer was (every
-    /// press logged the window's exact centre, at three different widths).
-    /// SwiftUI hit-tests that point, which can route the click to a different control.
-    /// SwiftUI reads the location from the window's current event, not from
-    /// the one passed to `mouseDown`, so the event has to be replaced before
-    /// dispatch: a local monitor may return a different event. Only an event
-    /// at the window's middle is replaced; any other passes through as it came.
-    /// The monitor exists on macOS 27 and later only: earlier systems report a
-    /// click where it happened, even one at the middle.
-    ///
-    /// The release has the same problem: the system sends the mouse-up at
-    /// once, while the button is still down, so a press-and-hold never lasts.
-    /// That release is held back, and sent when the button really comes up,
-    /// with the pointer's movement in between sent as drags.
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        stopWatchingRelease()
-        if let monitor = pointerMonitor { NSEvent.removeMonitor(monitor) }
-        pointerMonitor = nil
-        // Only macOS 27 relays the click: on macOS 26 every event is already
-        // where it happened, and the pointer may have moved since it was queued.
-        guard window != nil, osMajorVersion >= 27 else { return }
-        pointerMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
-            // Local monitors always run on the main thread; `NSEvent` is not
-            // Sendable, so it crosses `assumeIsolated` in a box.
-            let incoming = EventBox(event)
-            return MainActor.assumeIsolated {
-                // nil is a release held back, so it must not fall back to the original.
-                guard let self else { return incoming }
-                return EventBox(self.route(incoming.event!))
-            }.event
-        }
-    }
-
-    /// What the monitor hands on for `event`: nil holds a release back.
-    private func route(_ event: NSEvent) -> NSEvent? {
-        guard let window, event.window === window else { return event }
-        switch event.type {
-        case .leftMouseDown:
-            stopWatchingRelease()
-        case .leftMouseUp:
-            if buttonIsDown() {
-                watchRelease(like: event, in: window)
-                return nil
-            }
-            stopWatchingRelease()
-        default:
-            break
-        }
-        return atPointer(event, in: window)
-    }
-
-    private func atPointer(_ event: NSEvent, in window: NSWindow) -> NSEvent {
-        let reported = event.locationInWindow
-        // Only the relayed click: it sits at the exact middle of the window.
-        // An event anywhere else is accurate (macOS 26), and the pointer may
-        // have moved since it was queued, so it passes through as it is.
-        let middle = NSPoint(x: window.frame.width / 2, y: window.frame.height / 2)
-        guard abs(reported.x - middle.x) < 1.5, abs(reported.y - middle.y) < 1.5 else { return event }
-        let real = pointerInWindow(window)
-        guard hypot(real.x - reported.x, real.y - reported.y) > 2 else { return event }
-        return mouseEvent(event.type, at: real, like: event) ?? event
-    }
-
-    private func mouseEvent(_ type: NSEvent.EventType, at point: NSPoint, like event: NSEvent) -> NSEvent? {
-        NSEvent.mouseEvent(
-            with: type, location: point, modifierFlags: event.modifierFlags,
-            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: event.windowNumber, context: nil,
-            eventNumber: event.eventNumber, clickCount: event.clickCount, pressure: type == .leftMouseUp ? 0 : 1
-        )
-    }
-
-    /// Poll the button and the pointer until the button is really released.
-    private func watchRelease(like event: NSEvent, in window: NSWindow) {
-        stopWatchingRelease()
-        var last = pointerInWindow(window)
-        let template = EventBox(event)
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, let window = self.window else { return }
-                let now = self.pointerInWindow(window)
-                if !self.buttonIsDown() {
-                    self.stopWatchingRelease()
-                    if let up = self.mouseEvent(.leftMouseUp, at: now, like: template.event!) { NSApp.sendEvent(up) }
-                } else if hypot(now.x - last.x, now.y - last.y) >= 1 {
-                    last = now
-                    if let drag = self.mouseEvent(.leftMouseDragged, at: now, like: template.event!) { NSApp.sendEvent(drag) }
-                }
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        releaseWatch = timer
-    }
-
-    private func stopWatchingRelease() {
-        releaseWatch?.invalidate()
-        releaseWatch = nil
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        if event.modifierFlags.contains(.control) {
-            onRightMouseDown?()
-            return
-        }
-        super.mouseDown(with: event)
-    }
-
-    override func rightMouseDown(with event: NSEvent) {
-        onRightMouseDown?()
-    }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

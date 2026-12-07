@@ -33,11 +33,10 @@ final class MenuBarAppearanceTests: XCTestCase {
     }
 
     @MainActor
-    func testAPillIsVisibleOnALightAndADarkMenuBar() throws {
-        let pill = PillView(
-            field: .minutes, text: "30", focused: false, valid: true, glowVisible: false,
-            focusBounce: 0, rejectBounce: 0, reduceMotion: true, onTap: {}
-        )
-        try assertInkFollowsScheme(pill, name: "pill")
+    func testStatusItemIsVisibleOnALightAndADarkMenuBar() throws {
+        let harness = Harness()
+        defer { harness.home.destroy() }
+        let status = StatusRootView(model: MenuBarModel(), manager: harness.makeManager(), onWidthChange: { _ in })
+        try assertInkFollowsScheme(status, name: "status item")
     }
 }

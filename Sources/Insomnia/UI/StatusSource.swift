@@ -80,18 +80,6 @@ enum StatusLines {
         }
         return parts.isEmpty ? nil : parts.joined(separator: " \u{00B7} ")
     }
-
-    /// Warn about Chromium browsers launched with normal background settings.
-    static func throttleWarning(_ browsers: [String]) -> String? {
-        guard !browsers.isEmpty else { return nil }
-        let names: String
-        switch browsers.count {
-        case 1: names = browsers[0]
-        case 2: names = "\(browsers[0]) and \(browsers[1])"
-        default: names = browsers.dropLast().joined(separator: ", ") + ", and " + browsers.last!
-        }
-        return "\u{26A0} \(names) may slow down when hidden"
-    }
 }
 
 /// The one line about sleep, read from the journal
@@ -107,13 +95,11 @@ enum SleepHeldLine {
 
     static func line(sessionActive: Bool, sleepHeld: Bool) -> Line? {
         switch (sessionActive, sleepHeld) {
-        case (true, true):
-            Line(text: "Sleep held per journal \u{2014} not verified live", isWarning: false)
         case (true, false):
             Line(text: "Sleep is not held \u{2014} this session is not keeping the Mac awake", isWarning: true)
         case (false, true):
             Line(text: "Sleep still held with no session", isWarning: true)
-        case (false, false):
+        case (true, true), (false, false):
             nil
         }
     }

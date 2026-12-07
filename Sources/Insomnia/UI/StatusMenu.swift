@@ -12,13 +12,9 @@ enum StatusMenu {
             case info
             case warning
             case separator
-            case endSession
             case chargingAutomation(Bool)
             case settings
             case quit
-            /// Relaunch this browser with the occlusion flags. Carries the
-            /// display name so the menu item knows what to relaunch.
-            case relaunchBrowser(String)
         }
 
         let title: String
@@ -27,7 +23,6 @@ enum StatusMenu {
 
     static let settingsTitle = "Settings\u{2026}"
     static let quitTitle = "Quit Insomnia"
-    static let endSessionTitle = "End session"
     static let chargingTitle = "Charger Triggered Session"
 
     /// Disabled status lines, a separator, then session controls, Settings… and Quit. Empty
@@ -38,7 +33,6 @@ enum StatusMenu {
         sleepHeld: Bool,
         machine: String?,
         actions: String?,
-        throttledBrowsers: [String],
         error: String?,
         chargingAutomationEnabled: Bool
     ) -> [Item] {
@@ -52,23 +46,11 @@ enum StatusMenu {
         if let actions = present(actions) {
             out.append(Item(title: actions, kind: .info))
         }
-        if let throttle = present(StatusLines.throttleWarning(throttledBrowsers)) {
-            out.append(Item(title: throttle, kind: .warning))
-            // The warning alone is a dead end; each throttled browser gets a
-            // live item so the relaunch is still one click away, as it was
-            // from the popover this menu replaced.
-            for name in throttledBrowsers {
-                out.append(Item(title: "Relaunch \(name) unthrottled", kind: .relaunchBrowser(name)))
-            }
-        }
         if let error = present(error) {
             out.append(Item(title: "\u{26A0} \(error)", kind: .warning))
         }
         if !out.isEmpty {
             out.append(Item(title: "", kind: .separator))
-        }
-        if sessionActive {
-            out.append(Item(title: endSessionTitle, kind: .endSession))
         }
         out.append(Item(title: chargingTitle, kind: .chargingAutomation(chargingAutomationEnabled)))
         out.append(Item(title: settingsTitle, kind: .settings))
@@ -88,11 +70,9 @@ enum StatusMenu {
     static func menu(
         _ items: [Item],
         target: AnyObject?,
-        endSession: Selector,
         toggleCharging: Selector,
         settings: Selector,
-        quit: Selector,
-        relaunchBrowser: Selector
+        quit: Selector
     ) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -112,8 +92,6 @@ enum StatusMenu {
                 }
                 entry.attributedTitle = NSAttributedString(string: item.title, attributes: attributes)
                 menu.addItem(entry)
-            case .endSession:
-                menu.addItem(action(title: item.title, selector: endSession, key: "", target: target))
             case let .chargingAutomation(enabled):
                 let entry = action(title: item.title, selector: toggleCharging, key: "", target: target)
                 entry.state = enabled ? .on : .off
@@ -122,10 +100,6 @@ enum StatusMenu {
                 menu.addItem(action(title: item.title, selector: settings, key: ",", target: target))
             case .quit:
                 menu.addItem(action(title: item.title, selector: quit, key: "q", target: target))
-            case let .relaunchBrowser(name):
-                let entry = action(title: item.title, selector: relaunchBrowser, key: "", target: target)
-                entry.representedObject = name
-                menu.addItem(entry)
             }
         }
         return menu

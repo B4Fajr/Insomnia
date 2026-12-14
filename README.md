@@ -184,6 +184,14 @@ only work while the app runs.
 Before your first session, check Settings. Then run a short session you can
 watch, and read `~/Library/Logs/Insomnia/insomnia.log` afterward.
 
+## Latest Mac build + iPhone widget
+
+[See the latest source and widget setup](https://github.com/B4Fajr/Insomnia/tree/latest-mac-widget). This build adds manual Wi-Fi/Hotspot switching, Low Power Mode, cleanup confirmation, and moves the timer buttons toward the bottom corners.
+
+<a href="https://github.com/B4Fajr/Insomnia/tree/latest-mac-widget"><img src="https://raw.githubusercontent.com/B4Fajr/Insomnia/latest-mac-widget/extras/ios-widget/widget-preview.png" alt="Insomnia iPhone widget preview" width="260"></a>
+
+<sub>Preview shows the earlier button spacing.</sub>
+
 ## iPhone widget
 
 Control your Insomnia timer from your iPhone Home Screen. Tap **↻** to refresh, **+** to add an hour, or **−** to subtract an hour. It works over Wi-Fi or cellular without a VPN. Your Mac connects out to your own relay, so there’s no router port to open.

@@ -11,3 +11,7 @@ Keep your Mac awake for a set time, then adjust that timer from your iPhone.
 *Preview shows the earlier centered buttons; the current script moves them toward the corners.*
 
 This is a source snapshot of the customized Mac build. The default branch retains the existing fork. See [widget and relay setup](extras/ios-widget/README.md) for requirements.
+
+## Package a preview
+
+On Apple Silicon, run `./scripts/package-preview.sh ./dist`. It builds the app and bundles it with the install scripts but does not install or modify anything on your Mac. The preview is ad-hoc signed, not notarized, and still uses Insomnia’s existing app identifier. Test it on another Mac or in a VM, not alongside an active installation. Use the [relay setup](extras/ios-widget/README.md) for your own configuration.

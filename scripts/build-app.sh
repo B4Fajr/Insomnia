@@ -79,6 +79,10 @@ cd "$ROOT"
 # file. Such a build says so in the log at launch, in the status menu and in
 # Settings. The release workflow never sets it.
 BUILD_FLAGS=()
+if [[ -n "${INSOMNIA_SWIFT_SDK:-}" ]]; then
+  [[ -d "$INSOMNIA_SWIFT_SDK" ]] || { echo "Invalid SDK path" >&2; exit 2; }
+  BUILD_FLAGS+=(--build-system native -Xswiftc -sdk -Xswiftc "$INSOMNIA_SWIFT_SDK")
+fi
 if [[ "${INSOMNIA_LID_SIMULATION:-}" == 1 ]]; then
   BUILD_FLAGS+=(-Xswiftc -DINSOMNIA_LID_SIMULATION)
   echo "lid simulation compiled in (INSOMNIA_LID_SIMULATION=1): scripts/simulate-lid.sh will drive the lid actions during sessions"

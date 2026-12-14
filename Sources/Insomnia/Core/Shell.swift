@@ -38,7 +38,6 @@ enum Shell {
                 let err = Pipe()
                 process.standardOutput = out
                 process.standardError = err
-                let childExit = ProcessExit(process)
 
                 do {
                     try process.run()
@@ -58,7 +57,7 @@ enum Shell {
                 }
                 let outData = out.fileHandleForReading.readDataToEndOfFile()
                 group.wait()
-                childExit.wait()
+                process.waitUntilExit()
 
                 continuation.resume(returning: ShellResult(
                     status: process.terminationStatus,

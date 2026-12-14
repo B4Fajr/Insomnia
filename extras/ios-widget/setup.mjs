@@ -5,7 +5,7 @@ import {join, resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 
 const source = fileURLToPath(new URL('.',import.meta.url))
-const target = join(homedir(),'Library/Application Support/Insomnia Relay')
+const target = join(homedir(),'Library/Application Support/Insomnia Widget/relay')
 const macFile = join(target,'mac.json')
 const phoneFile = join(target,'phone.json')
 const get = name => JSON.parse(readFileSync(name,'utf8'))
@@ -29,6 +29,9 @@ const mac = {...state(macFile),app}, phone = state(phoneFile)
 writeFileSync(macFile,JSON.stringify(mac)+'\n',{mode:0o600})
 writeFileSync(phoneFile,JSON.stringify(phone)+'\n',{mode:0o600})
 cpSync(join(source,'mac-agent.mjs'),join(target,'mac-agent.mjs'))
+cpSync(join(source,'../../scripts/insomnia-control'),join(target,'../insomnia-control'))
+cpSync(join(source,'network-menu'),join(target,'network-menu'),{recursive:true})
+mkdirSync(join(target,'instant-switch'),{recursive:true})
 cpSync(join(source,'node_modules','ws'),join(target,'node_modules','ws'),{recursive:true})
 const template = readFileSync(join(source,'Insomnia Timer.template.js'),'utf8')
 const icons = Object.fromEntries(['open','closed'].map(k => [k,readFileSync(join(source,'eye-'+k+'.png')).toString('base64')]))

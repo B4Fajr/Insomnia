@@ -1,75 +1,24 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
-/// A draft of the shared default preset. Invalid edits stay in the field;
-/// they never replace the duration used by the menu bar's next click.
-struct MinimalDurationSetting {
-    var text: String
-    var error: String?
-    private var originalText: String
-
-    init(seconds: TimeInterval) {
-        text = Self.label(for: seconds)
-        originalText = text
-    }
-
-    /// Returns true only when a valid edit changed the config and needs saving.
-    mutating func apply(to config: inout Config) -> Bool {
-        guard text != originalText else {
-            error = nil
-            return false
-        }
-        guard let duration = DurationParser.seconds(from: text) else {
-            error = "Enter a duration greater than zero, such as 30m or 1h30m."
-            return false
-        }
-        guard duration <= config.maxDuration else {
-            error = "The duration cannot exceed \(Self.label(for: config.maxDuration))."
-            return false
-        }
-        error = nil
-        text = Self.label(for: duration)
-        originalText = text
-        guard config.defaultPreset != duration else { return false }
-        config.defaultPreset = duration
-        return true
-    }
-
-    /// Unlike a short countdown label, preserve the minutes of multi-day
-    /// durations. Merely focusing an existing value never rewrites it.
-    static func label(for seconds: TimeInterval) -> String {
-        guard seconds.isFinite, seconds >= 0, seconds / 60 < Double(Int.max) else { return "" }
-        let totalMinutes = Int((seconds / 60).rounded(.up))
-        let days = totalMinutes / 1440
-        let hours = totalMinutes % 1440 / 60
-        let minutes = totalMinutes % 60
-        var parts: [String] = []
-        if days > 0 { parts.append("\(days)d") }
-        if hours > 0 { parts.append("\(hours)h") }
-        if minutes > 0 { parts.append("\(minutes)m") }
-        return parts.isEmpty ? "0m" : parts.joined(separator: " ")
-    }
-}
-
-/// The settings window (spec 10): one page grouped by what happens, with
-/// Edit Apps and the hotspot in sheets. Every change is saved to
-/// config.json as it is made.
+/// The settings window (spec 10). Every change is written straight through
+/// `manager.config` to config.json.
 struct SettingsView: View {
     let manager: SessionManager
-    let secrets: any HotspotSecretStore
-    let locationPermission: LocationPermission
-    /// Launch at login as macOS reports it, not as config.json remembers it.
-    let loginItem: LoginItem
-    /// The "Check for updates" button's one request and its report.
-    let releases: ReleaseChecker
 
-    @State private var editingApps = false
-    @State private var editingHotspot = false
-    @State private var minimalDuration = MinimalDurationSetting(seconds: Config().defaultPreset)
-    @FocusState private var minimalDurationFocused: Bool
+    @State private var chargingDuration = ""
+    @State private var newFreezeBundle = ""
+    @State private var newAgentBundle = ""
+    @State private var newTmuxTarget = ""
+    @State private var loginItemError: String?
+    /// Names of the apps the automatic lid-close scope would freeze right
+    /// now (the freeze list excluded); refreshed on appear and toggle.
+    @State private var wouldFreeze: [String] = []
 
     var body: some View {
         Form {
+            chargingSection
             lidSection
             agentSection
             powerSection
@@ -77,374 +26,307 @@ struct SettingsView: View {
             appSection
         }
         .formStyle(.grouped)
-        // One width, so a long notice wraps instead of widening the window.
-        // No height: on a screen shorter than the form, SettingsWindow's
-        // window fits the screen and the form scrolls.
-        .frame(width: 490)
-        // The user may have approved or removed the login item in System
-        // Settings since launch (LoginItem also re-reads whenever the app
-        // becomes active, for a window left open).
+        .frame(width: 520)
+        .frame(minHeight: 560, idealHeight: 720)
         .onAppear {
-            loginItem.refresh()
-            minimalDuration = MinimalDurationSetting(seconds: manager.config.defaultPreset)
+            refreshWouldFreeze()
         }
-        .sheet(isPresented: $editingApps) { AppsSheet(manager: manager) }
-        .sheet(isPresented: $editingHotspot) {
-            HotspotSheet(manager: manager, secrets: secrets, locationPermission: locationPermission)
-        }
-        .onChange(of: manager.config.defaultPreset) {
-            if !minimalDurationFocused {
-                minimalDuration = MinimalDurationSetting(seconds: manager.config.defaultPreset)
-            }
-        }
-        .onChange(of: minimalDurationFocused) {
-            if !minimalDurationFocused { commitMinimalDuration() }
-        }
+        // The preview depends on the toggle, both lists and what is running:
+        // recompute on any config change and whenever an app launches or quits.
+        .onChange(of: manager.config) { refreshWouldFreeze() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didLaunchApplicationNotification)) { _ in refreshWouldFreeze() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in refreshWouldFreeze() }
     }
 
-    private func commitMinimalDuration() {
-        manager.updateConfig { config in _ = minimalDuration.apply(to: &config) }
+    // MARK: Bindings
+
+    private func bind<T>(_ keyPath: WritableKeyPath<Config, T>) -> Binding<T> {
+        Binding(
+            get: { manager.config[keyPath: keyPath] },
+            set: { value in update { $0[keyPath: keyPath] = value } }
+        )
     }
 
-    /// Under the keep-awake toggle.
-    static let keepScreenAwakeNote = "Off by default. When on, the display never turns off on its own during a session, so the screen saver never starts and the screen never locks while idle, and agents that drive the screen keep working. With the lid closed the display goes to brightness 0 instead of sleeping. \"Lock the screen\" under When the lid closes still locks it at a lid close. When the session ends, idle display sleep and the lock come back. Anyone who opens the Mac during the session finds it unlocked, unless a lid close locked it."
+    private func update(_ change: (inout Config) -> Void) {
+        manager.updateConfig(change)
+    }
 
-    /// Under the mute toggle and in the README. Apple Platform Security,
-    /// "Hardware microphone disconnect".
-    nonisolated static let microphoneNote =
-        "On Mac laptops with Apple silicon or a T2 chip, closing the lid disconnects the "
-        + "built-in microphone in hardware. Recording a meeting with the lid closed needs "
-        + "AirPods or an external mic."
+    // MARK: Sections
 
-    private var lidSection: some View {
-        Section("When the lid closes") {
-            // The one-time lid-close update, for a user who has
-            // notifications turned off. Stays until dismissed.
-            if let notice = manager.config.lidCloseDefaultsNotice {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(notice.settingsLine)
-                        .font(.callout)
-                    Spacer()
-                    Button("Dismiss") { manager.dismissLidCloseNotice() }
+    private var chargingSection: some View {
+        Section {
+            Toggle(StatusMenu.chargingTitle, isOn: bind(\.startOnACPower))
+            LabeledContent("Automatic session duration") {
+                HStack {
+                    TextField("Automatic session duration in hours", text: $chargingDuration, prompt: Text(chargingDurationLabel))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 100)
+                        .onSubmit(saveChargingDuration)
+                    Text("hours")
+                        .foregroundStyle(.secondary)
+                    Button("Set", action: saveChargingDuration)
+                        .disabled(parsedChargingDuration == nil)
                 }
             }
-            Toggle(isOn: manager.binding(\.lockScreenOnLidClose)) {
-                Text("Lock the screen")
-                Text("On: closing the lid during a session locks the screen, and opening it asks for your login password. Command-line agents and browser automation keep running; agents that work through the screen, such as computer use, wait until you sign in. Off: the Mac stays signed in with the lid closed. A lid closed on an external display does not lock until the display is unplugged.")
-            }
-            Toggle(
-                "Turn off the display and keyboard backlight",
-                isOn: manager.binding(\.darkenDisplayOnLidClose))
-            ForEach(manager.darkenRefusals, id: \.self) { reason in
-                Text(reason)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-            Toggle(isOn: manager.binding(\.muteOnLidClose)) {
-                Text("Mute audio")
-                Text(Self.microphoneNote)
-            }
-            // A floor input: the manager applies a change at once
-            // (`SessionManager.floorInputsChanged`).
-            Toggle("Turn on Low Power Mode", isOn: manager.binding(\.lowPowerOnLidClose))
+        } header: {
+            Text("Charging automation")
+        } footer: {
+            Text("Connecting power starts a timer when Insomnia is idle. Disconnecting power ends that timer.")
+        }
+    }
+
+    private var chargingDurationLabel: String {
+        let duration = SessionMath.clamp(manager.config.acSessionDuration, maxDuration: manager.config.maxDuration)
+        return (duration / 3600).formatted(.number.grouping(.never).precision(.fractionLength(0...4)))
+    }
+
+    private var parsedChargingDuration: TimeInterval? {
+        guard let duration = DurationParser.seconds(fromHours: chargingDuration),
+              duration == SessionMath.clamp(duration, maxDuration: manager.config.maxDuration) else { return nil }
+        return duration
+    }
+
+    private func saveChargingDuration() {
+        guard let duration = parsedChargingDuration else { return }
+        update { $0.acSessionDuration = duration }
+        if manager.config.acSessionDuration == duration { chargingDuration = "" }
+    }
+
+    private var lidSection: some View {
+        Section {
+            Toggle("Turn off the display and keyboard backlight", isOn: bind(\.darkenDisplayOnLidClose))
+            bundleList(
+                title: "Freeze while the lid is closed",
+                items: manager.config.freezeList,
+                newValue: $newFreezeBundle,
+                add: { id in update { if !$0.freezeList.contains(id) { $0.freezeList.append(id) } } },
+                remove: { id in update { $0.freezeList.removeAll { $0 == id } } }
+            )
+            Toggle("Freeze every other app while the lid is closed", isOn: bind(\.freezeAllApps))
+            Text(wouldFreezeText)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Toggle("Pause Docker Desktop when no containers are running", isOn: bind(\.dockerRule))
+            Toggle("Mute audio on lid close", isOn: bind(\.muteOnLidClose))
+            Toggle("Low Power Mode while the lid is closed", isOn: bind(\.lowPowerOnLidClose))
+                // A floor input: apply it now if the lid is already closed.
+                .onChange(of: manager.config.lowPowerOnLidClose) { manager.services?.reevaluateFloors() }
+        } header: {
+            Text("Lid-close actions")
+        } footer: {
+            Text("Every Dock app that is not an agent app, an Apple app, Docker Desktop or a built-in protected app (editors, AI apps, Tailscale, local model servers) is stopped with SIGSTOP and resumed when the lid opens. Apps on the list above are always frozen; agent apps never are. The display brightness and keyboard backlight are saved, set to zero and restored when the lid opens. If Insomnia is not running when you open the lid, press the brightness-up key.")
         }
     }
 
     private var agentSection: some View {
-        Section("Apps") {
-            LabeledContent {
-            } label: {
-                Text("Keep running")
-                Text(RunningApps.summary(of: manager.config.apps(with: .keepRunning)))
-            }
-            LabeledContent {
-            } label: {
-                Text("Freeze when lid closes")
-                Text(RunningApps.summary(of: manager.config.apps(with: .freeze)))
-            }
-            HStack {
-                Spacer()
-                Button("Edit Apps\u{2026}") { editingApps = true }
-            }
+        Section {
+            bundleList(
+                title: "Never throttle or freeze",
+                items: manager.config.agentList,
+                newValue: $newAgentBundle,
+                add: { id in update { if !$0.agentList.contains(id) { $0.agentList.append(id) } } },
+                remove: { id in update { $0.agentList.removeAll { $0 == id } } }
+            )
+        } header: {
+            Text("Agent apps")
+        } footer: {
+            Text("Agent apps are never frozen or throttled. Editors, AI apps, terminals, agent-driven browsers, Tailscale and local model servers are also protected from the automatic lid-close scope even when they are not listed here; adding one to the freeze list above overrides that.")
         }
+    }
+
+    private var wouldFreezeText: String {
+        wouldFreeze.isEmpty ? "Would freeze now: nothing else" : "Would freeze now: \(wouldFreeze.joined(separator: ", "))"
+    }
+
+    /// Same planner as the lid-close action, over the apps running now.
+    private func refreshWouldFreeze() {
+        let selfId = Bundle.main.bundleIdentifier ?? Paths.bundleIdentifier
+        wouldFreeze = FreezePlanner.automaticCandidates(config: manager.config, apps: Freezer.runningApps(), selfBundleId: selfId).map(\.name)
     }
 
     private var powerSection: some View {
-        Section("Battery") {
-            Picker("Turn on Low Power Mode below", selection: lowPowerFloor) {
-                floorLevels(through: 100, keeping: manager.config.lowPowerFloor)
+        Section("Battery and thermal") {
+            Stepper(value: bind(\.lowPowerFloor), in: 0...100, step: 5) {
+                LabeledContent("Low Power Mode below", value: "\(manager.config.lowPowerFloor)%")
             }
-            Picker(selection: endFloor) {
-                floorLevels(through: Config.maxEndFloor, keeping: manager.config.endFloor)
-            } label: {
-                Text("End the session below")
-                Text(
-                    "Stays below the Low Power Mode level. Moving one onto the other moves it "
-                        + "along, and Never for Low Power Mode turns this off.")
+            Stepper(value: bind(\.endFloor), in: 0...100, step: 5) {
+                LabeledContent("End session below", value: "\(manager.config.endFloor)%")
             }
-            Toggle(isOn: manager.binding(\.thermalRules)) {
-                Text("Protect against overheating")
-                Text(
-                    "Turns on Low Power Mode when the Mac runs hot, and ends the session "
-                        + "if it gets critically hot.")
-            }
-            Toggle(isOn: manager.binding(\.thermalHoldUntilNominal)) {
-                Text("Keep Low Power Mode on until the Mac fully cools")
-                Text(
-                    "On: Low Power Mode turned on for heat stays on until the thermal state "
-                        + "is back to nominal. Off: it goes off once the state drops below "
-                        + "serious, so full speed comes back sooner, but the mode can switch on "
-                        + "and off again as the Mac heats up.")
-            }
-            .disabled(!manager.config.thermalRules)
-        }
-    }
-
-    /// The floor menus go through the Config setters, which move the other
-    /// floor when the two would cross.
-    private var lowPowerFloor: Binding<Int> {
-        Binding(
-            get: { manager.config.lowPowerFloor },
-            set: { level in manager.updateConfig { $0.setLowPowerFloor(level) } })
-    }
-
-    private var endFloor: Binding<Int> {
-        Binding(
-            get: { manager.config.endFloor },
-            set: { level in manager.updateConfig { $0.setEndFloor(level) } })
-    }
-
-    private func floorLevels(through max: Int, keeping current: Int) -> some View {
-        ForEach(Config.floorChoices(through: max, keeping: current), id: \.self) { level in
-            Text(level == 0 ? "Never" : "\(level)%").tag(level)
+            Toggle("Thermal rules (Low Power Mode when hot, end when critical)", isOn: bind(\.thermalRules))
         }
     }
 
     private var networkSection: some View {
-        Section("If Wi-Fi drops") {
-            LabeledContent {
-                Button(hotspotName.isEmpty ? "Set Up\u{2026}" : "Edit\u{2026}") {
-                    editingHotspot = true
-                }
-            } label: {
-                Text("Join an iPhone hotspot")
-                Text(hotspotSummary)
+        Section {
+            Stepper(value: nudgeSeconds, in: 10...900, step: 10) {
+                LabeledContent("Nudge tmux after", value: "\(Int(manager.config.nudgeThreshold)) s offline")
             }
-            // What the failover last found wrong with the saved password.
-            if let notice = manager.services?.status.hotspotPasswordReport?
-                .problem(for: hotspotName)?.settingsNotice
-            {
-                Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-        }
-    }
-
-    private var hotspotName: String { HotspotSSID.normalized(manager.config.hotspotSSID) }
-
-    /// The hotspot set up, or "Not set up", and how many tmux panes an
-    /// outage nudges.
-    private var hotspotSummary: String {
-        let panes = manager.config.tmuxTargets.count
-        let nudges = panes == 0 ? "" : ", nudges \(panes) tmux \(panes == 1 ? "pane" : "panes")"
-        return (hotspotName.isEmpty ? "Not set up" : hotspotName) + nudges
-    }
-
-    private var appSection: some View {
-        Section("General") {
-            Picker(selection: manager.binding(\.menuBarMode)) {
-                ForEach(Config.MenuBarMode.allCases, id: \.self) { style in
-                    Text(Self.styleName(style)).tag(style)
-                }
-            } label: {
-                Text("Menu bar")
-                Text(Self.styleDescription(manager.config.menuBarMode))
-            }
-            Toggle(isOn: manager.binding(\.oneClickStart)) {
-                Text("Start a session with one click")
-                Text(Self.oneClickDescription(manager.config.menuBarMode))
-            }
-            .disabled(manager.config.menuBarMode == .minimal)
-            if manager.config.menuBarMode == .minimal {
-                // Every Minimal click adds this length, so any length can be
-                // typed, not only a preset.
-                TextField("Default session length", text: $minimalDuration.text, prompt: Text("1d 2h 30m"))
-                    .textFieldStyle(.roundedBorder)
-                    .focused($minimalDurationFocused)
-                    .onSubmit(commitMinimalDuration)
-                    .onChange(of: minimalDuration.text) { minimalDuration.error = nil }
-                    .onDisappear(perform: commitMinimalDuration)
-                    .help("Days, hours and minutes, such as 1d 2h 30m. Press Return to save.")
-                if let error = minimalDuration.error {
-                    Text(error).font(.caption).foregroundStyle(.red)
-                }
-            } else {
-                Picker("Default session length", selection: manager.binding(\.defaultPreset)) {
-                    ForEach(lengths, id: \.self) { length in
-                        Text(Self.lengthLabel(length)).tag(length)
+            ForEach(manager.config.tmuxTargets, id: \.self) { t in
+                HStack {
+                    Text(t).font(.system(.body, design: .monospaced))
+                    Spacer()
+                    removeButton {
+                        update { $0.tmuxTargets.removeAll { $0 == t } }
                     }
                 }
             }
-            Picker("Default field", selection: manager.binding(\.defaultFocusField)) {
-                ForEach(DurationInput.Field.allCases, id: \.self) { field in
-                    Text(field.placeholder).tag(field)
-                }
+            HStack {
+                TextField("tmux target (session:window.pane)", text: $newTmuxTarget)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(addTmuxTarget)
+                Button("Add", action: addTmuxTarget)
+                    .disabled(newTmuxTarget.trimmingCharacters(in: .whitespaces).isEmpty)
             }
-            .help("The pill that is focused when the pills open")
-            Picker("Countdown", selection: manager.binding(\.countdownStyle)) {
-                Text("Time left").tag(CountdownStyle.remaining)
-                Text("End time").tag(CountdownStyle.endTime)
+        } header: {
+            Text("Network recovery")
+
+        }
+    }
+
+    private var nudgeSeconds: Binding<Int> {
+        Binding(
+            get: { Int(manager.config.nudgeThreshold) },
+            set: { seconds in update { $0.nudgeThreshold = TimeInterval(seconds) } }
+        )
+    }
+
+    private func addTmuxTarget() {
+        let t = newTmuxTarget.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty else { return }
+        update { if !$0.tmuxTargets.contains(t) { $0.tmuxTargets.append(t) } }
+        newTmuxTarget = ""
+    }
+
+    private var appSection: some View {
+        Section("App") {
+            Toggle("Launch at login", isOn: launchAtLogin)
+            if let loginItemError {
+                Text(loginItemError).font(.caption).foregroundStyle(.red)
             }
-            .help("What the menu bar shows during a session")
-            // Apply it now if a session is running.
-            .onChange(of: manager.config.countdownStyle) { manager.countdownStyleChanged() }
-            Toggle(isOn: manager.binding(\.showMenuBarCountdown)) {
-                Text("Show the countdown in the menu bar")
-                Text("Off: the eye alone shows a session, open while one runs and closed when none does. Right-click it for the time left and End session; click it to add time.")
-            }
-            Toggle("Keep the screen on and unlocked", isOn: manager.binding(\.keepScreenAwake))
-                .onChange(of: manager.config.keepScreenAwake) { manager.syncScreenAwake() }
-            Text(Self.keepScreenAwakeNote)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            Toggle(isOn: manager.binding(\.sessionSounds)) {
-                Text("Play a sound when you start or end a session")
-                Text("Only for a start or an end you ask for in the menu bar, and not while the displays sleep or the lid is closed.")
-            }
-            Toggle("Open at login", isOn: launchAtLogin)
-            loginItemNote
-            LabeledContent("Version") {
-                Text(AppBuild.current.label)
+            LabeledContent("Config") {
+                Text(manager.paths.configFile.path)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }
-            releaseCheck
-            if LidSimulationBuild.isCompiledIn {
-                Text(LidSimulationBuild.marker)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
         }
     }
 
-    /// What Settings calls each menu bar style.
-    static func styleName(_ style: Config.MenuBarMode) -> String {
-        switch style {
-        case .pills: "Pills"
-        case .compact: "Compact"
-        case .minimal: "Minimal"
-        case .popover: "Popover"
-        }
-    }
-
-    /// One line under the menu bar picker on what the chosen style does.
-    static func styleDescription(_ style: Config.MenuBarMode) -> String {
-        switch style {
-        case .pills: "Duration pills and the countdown beside the eye."
-        case .compact: "Only the eye. A click opens the pills in a panel."
-        case .minimal: "A ring for the time left. Click adds, hold ends."
-        case .popover: "The eye and its countdown. Any click opens a popover."
-        }
-    }
-
-    /// One line under the one-click switch on what a click does with it on
-    /// and off in the chosen style.
-    static func oneClickDescription(_ style: Config.MenuBarMode) -> String {
-        switch style {
-        case .pills:
-            "On: with no session running, a click starts the default length and Option-click opens the pills. Off: a click opens the pills."
-        case .compact:
-            "On: with no session running, a click starts the default length and Option-click opens the panel. Off: a click opens the panel."
-        case .popover:
-            "On: with no session running, a click starts the default length, and Option-click or right-click opens the popover. Off: a click opens the popover."
-        case .minimal:
-            "Minimal adds the default length on every click, so this switch does nothing in Minimal."
-        }
-    }
-
-    /// The presets, plus a default that is no longer one of them.
-    private var lengths: [TimeInterval] {
-        Set(manager.config.presets + [manager.config.defaultPreset]).sorted()
-    }
-
-    /// "30 minutes", "4 hours", "3 days", in the user's locale; tests pass
-    /// an English one.
-    static func lengthLabel(_ seconds: TimeInterval, locale: Locale = .autoupdatingCurrent)
-        -> String
-    {
-        Duration.seconds(seconds)
-            .formatted(.units(allowed: [.days, .hours, .minutes], width: .wide).locale(locale))
-    }
-
-    /// The update check: one request to GitHub's releases list per click,
-    /// and the report under the buttons. It opens the releases page and
-    /// installs nothing; the installer run again is the upgrade.
-    @ViewBuilder
-    private var releaseCheck: some View {
-        HStack {
-            Button(releases.state == .checking ? "Checking" : "Check for updates") { releases.check() }
-                .disabled(releases.state == .checking)
-            Button("Open releases page") { NSWorkspace.shared.open(GitHubReleaseFetcher.releasesPage) }
-        }
-        switch releases.state {
-        case .idle:
-            Text("Asks GitHub when you click, and installs nothing. To upgrade, run the installer again.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        case .checking:
-            EmptyView()
-        case let .checked(report):
-            Text(report.summary)
-                .font(.caption)
-                .foregroundStyle(report.standing == .newerStableAvailable ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-                .textSelection(.enabled)
-        case let .failed(reason):
-            Text("Could not check: \(reason)")
-                .font(.caption)
-                .foregroundStyle(.red)
-        }
-    }
-
-    /// The switch shows what macOS has on file (`LoginItem.isRegistered`:
-    /// enabled or waiting for approval), so a registration that an upgrade
-    /// dropped reads as off even while config.json still says on, and a
-    /// pending one can be withdrawn by turning the switch off; the note
-    /// below explains the state.
     private var launchAtLogin: Binding<Bool> {
         Binding(
-            get: { loginItem.isRegistered },
+            get: { manager.config.launchAtLogin },
             set: { on in
-                // Persist only what macOS accepted; a refused change leaves
-                // the flag as it was and its error on screen.
-                manager.updateConfig { config in _ = loginItem.set(on, config: &config) }
+                do {
+                    if on {
+                        try SMAppService.mainApp.register()
+                    } else {
+                        try SMAppService.mainApp.unregister()
+                    }
+                    loginItemError = nil
+                    // Persist only what macOS actually applied.
+                    update { $0.launchAtLogin = on }
+                } catch {
+                    loginItemError = "Login item: \(error.localizedDescription)"
+                    Log.error("launch at login \(on ? "register" : "unregister") failed: \(error.localizedDescription)")
+                }
             }
         )
     }
 
-    /// One line under the switch: the last error, a pending approval with
-    /// the button that opens Login Items, or a flag macOS no longer honours.
-    @ViewBuilder
-    private var loginItemNote: some View {
-        if let error = loginItem.error {
-            Text("Login item: \(error)").font(.caption).foregroundStyle(.red)
-        } else if loginItem.needsApproval {
-            HStack {
-                Text(
-                    "Waiting for approval in System Settings > General > Login Items. "
-                        + "Turn the switch off to withdraw it.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Open Login Items") { loginItem.openLoginItems() }
+    // MARK: Bundle id lists
+
+    private func bundleList(
+        title: String,
+        items: [String],
+        newValue: Binding<String>,
+        add: @escaping (String) -> Void,
+        remove: @escaping (String) -> Void
+    ) -> some View {
+        Group {
+            Text(title).font(.headline)
+            ForEach(items, id: \.self) { id in
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(RunningApps.displayName(for: id))
+                        Text(id).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    removeButton { remove(id) }
+                }
             }
-        } else if manager.config.launchAtLogin, !loginItem.isRegistered {
-            Text(
-                "Login item: macOS reports it \(loginItem.status.description). "
-                    + "Turn the switch on to register it again.")
-                .font(.caption)
-                .foregroundStyle(.orange)
+            HStack {
+                TextField("Bundle identifier", text: newValue)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        let v = newValue.wrappedValue.trimmingCharacters(in: .whitespaces)
+                        guard !v.isEmpty else { return }
+                        add(v)
+                        newValue.wrappedValue = ""
+                    }
+                Button("Add") {
+                    let v = newValue.wrappedValue.trimmingCharacters(in: .whitespaces)
+                    guard !v.isEmpty else { return }
+                    add(v)
+                    newValue.wrappedValue = ""
+                }
+                .disabled(newValue.wrappedValue.trimmingCharacters(in: .whitespaces).isEmpty)
+                Menu("Add running app…") {
+                    let apps = RunningApps.candidates(excluding: items)
+                    if apps.isEmpty {
+                        Text("No other apps running")
+                    }
+                    ForEach(apps, id: \.bundleID) { app in
+                        Button(app.name) { add(app.bundleID) }
+                    }
+                }
+                .fixedSize()
+            }
         }
+    }
+
+    private func removeButton(_ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "minus.circle.fill")
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .help("Remove")
+    }
+}
+
+/// Running apps offered by "Add running app…": everything with a bundle id
+/// that is not Apple's own.
+@MainActor
+enum RunningApps {
+    struct Entry: Hashable {
+        let bundleID: String
+        let name: String
+    }
+
+    static func candidates(excluding: [String]) -> [Entry] {
+        let me = Bundle.main.bundleIdentifier
+        var seen = Set<String>()
+        var out: [Entry] = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard let id = app.bundleIdentifier, !id.hasPrefix("com.apple."), id != me,
+                  app.activationPolicy != .prohibited,
+                  !excluding.contains(id), !seen.contains(id) else { continue }
+            seen.insert(id)
+            out.append(Entry(bundleID: id, name: app.localizedName ?? id))
+        }
+        return out.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Name of a running app for a bundle id, or the last path component.
+    static func displayName(for bundleID: String) -> String {
+        if let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }),
+           let name = app.localizedName {
+            return name
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            return url.deletingPathExtension().lastPathComponent
+        }
+        return bundleID.split(separator: ".").last.map(String.init) ?? bundleID
     }
 }

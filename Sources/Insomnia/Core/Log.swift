@@ -3,23 +3,17 @@ import os
 
 /// Unified logging plus a plain-text line appended to insomnia.log, which is
 /// shared with backstop.sh so one file tells the whole story.
-///
-/// The unified log is readable by every program running as the user (and
-/// by anyone with a sysdiagnose), so message bodies go there as private
-/// data: `log show` prints `<private>` in their place. The bodies name
-/// SSIDs, tmux targets, process names and bundle ids. insomnia.log keeps
-/// the full text for the user; its permissions are its own protection.
 enum Log {
     static let logger = Logger(subsystem: Paths.bundleIdentifier, category: "core")
     private static let lock = NSLock()
 
     static func info(_ message: String) {
-        logger.info("\(message, privacy: .private)")
+        logger.info("\(message, privacy: .public)")
         append(level: "info", message)
     }
 
     static func error(_ message: String) {
-        logger.error("\(message, privacy: .private)")
+        logger.error("\(message, privacy: .public)")
         append(level: "error", message)
     }
 
@@ -29,13 +23,17 @@ enum Log {
         lock.lock()
         defer { lock.unlock() }
         do {
-            // Owner-only, and rotated to insomnia.log.1 past OwnerOnly.maxLogBytes.
-            // A chmod or rotation that fails is thrown after the line is
-            // written, so it reaches the unified log below.
-            try OwnerOnly.appendToLog(line, at: paths.logFile)
+            try FileManager.default.createDirectory(at: paths.logs, withIntermediateDirectories: true)
+            let url = paths.logFile
+            if !FileManager.default.fileExists(atPath: url.path) {
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+            }
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data(line.utf8))
         } catch {
-            // The description carries a path under the home directory.
-            logger.error("insomnia.log: \(error.localizedDescription, privacy: .private)")
+            logger.error("log append failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 }

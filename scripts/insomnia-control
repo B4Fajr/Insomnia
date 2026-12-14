@@ -1,0 +1,27 @@
+#!/bin/zsh
+set -eu
+case "${1:-}" in on|off|add|subtract|status) action="$1";; *) print -u2 'Usage: insomnia-control on|off|add|subtract|status'; exit 64;; esac
+dir="$HOME/Library/Application Support/Insomnia/PhoneControls"
+if [[ ! -d "$dir" || -L "$dir" || $(/usr/bin/stat -f '%u:%Lp' "$dir") != "$EUID:700" ]]; then
+    print -u2 'Insomnia’s private command folder is unavailable.'
+    exit 69
+fi
+umask 077
+id=$(/usr/bin/uuidgen)
+request="$dir/$id.request"
+reply="$dir/$id.reply"
+draft="$dir/.$id.tmp"
+trap 'rm -f -- "$request" "$reply" "$draft"' EXIT
+printf '{"command":"%s","expires":%d}\n' "$action" "$(( $(/bin/date +%s) + 12 ))" > "$draft"
+/bin/mv "$draft" "$request"
+for (( i=0; i<60; i++ )); do
+    if [[ -f "$reply" ]]; then
+        result=$(/bin/cat "$reply")
+        print -r -- "$result"
+        [[ "$result" == *'"ok":true'* ]]
+        exit $?
+    fi
+    /bin/sleep 0.2
+done
+print -u2 'No reply from Insomnia. Check that the app is running.'
+exit 75

@@ -12,9 +12,9 @@ import SwiftUI
 @MainActor
 final class SettingsWindow {
     private var window: NSWindow?
-    private let content: () -> SettingsView
+    private let content: () -> AnyView
 
-    init(content: @escaping () -> SettingsView) {
+    init(content: @escaping () -> AnyView) {
         self.content = content
     }
 
@@ -24,28 +24,21 @@ final class SettingsWindow {
         let window = window ?? make()
         self.window = window
         NSApp.activate(ignoringOtherApps: true)
-        if !window.isVisible, let form = window.contentView {
-            // The form's full height, for the rows it shows now. AppKit
-            // fits a resizable window to a shorter screen, and the form
-            // scrolls the rest.
-            window.setContentSize(form.fittingSize)
+        if !window.isVisible {
             window.center()
         }
         window.makeKeyAndOrderFront(nil)
     }
 
-    func make() -> NSWindow {
+    private func make() -> NSWindow {
         let host = NSHostingController(rootView: content())
         let window = NSWindow(contentViewController: host)
         window.title = "Insomnia Settings"
-        // Resizable only so it can fit the screen (the form fixes the
-        // width). HIG Settings: minimize and zoom dimmed; the menu bar icon
-        // reopens it.
-        window.styleMask = [.titled, .closable, .resizable]
-        window.standardWindowButton(.zoomButton)?.isEnabled = false
+        window.styleMask = [.titled, .closable, .miniaturizable]
         // Closing settings must not deallocate the window: the status item
         // keeps a reference and reopens the same one.
         window.isReleasedWhenClosed = false
+        window.setContentSize(host.view.fittingSize)
         window.isRestorable = false
         return window
     }

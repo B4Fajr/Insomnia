@@ -1,0 +1,30 @@
+#!/bin/zsh
+set -eu
+root=${0:A:h}
+p="$root/peekaboo"
+m="$root/match-wifi-menu"
+region="$("$m" region)"
+origin="${region%%,*}"
+d="$(mktemp -d /tmp/insomnia-wifi-bar.XXXXXX)"
+trap 'rm -f "$d/bar.png"; rmdir "$d"' EXIT
+locate() {
+  "$p" see --mode area --region "$region" --no-elements --path "$d/bar.png" --timeout 1800 >/dev/null
+  local template point chosen=""
+  for template in "$root"/WiFiMenuTemplate*.png(N) "$root"/HotspotMenuTemplate*.png(N); do
+    point="$("$m" "$template" "$d/bar.png" || true)"
+    [[ -n "$point" ]] || continue
+    if [[ -n "$chosen" && "$point" != "$chosen" ]]; then
+      local px="${point%%,*}" py="${point##*,}" cx="${chosen%%,*}" cy="${chosen##*,}"
+      (( px-cx <= 2 && cx-px <= 2 && py-cy <= 2 && cy-py <= 2 )) || return 1
+    fi
+    chosen="$point"
+  done
+  [[ -n "$chosen" ]] || return 1
+  print -r -- "$chosen"
+}
+first="$(locate)"
+rm -f "$d/bar.png"
+second="$(locate)"
+[[ "$first" == "$second" ]]
+x="${second%%,*}"; y="${second##*,}"
+"$p" click --at "$((origin+x)),$y" --global --foreground --no-auto-focus --json >/dev/null

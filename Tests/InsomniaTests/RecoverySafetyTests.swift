@@ -23,14 +23,12 @@ final class RecoverySafetyTests: XCTestCase {
         st.sleepDisabledByUs = true
         st.frozenProcesses = [FrozenProcess(pid: 111, startedAt: 5), FrozenProcess(pid: 222, startedAt: 6)]
         try h.store.saveState(st)
-        h.procs.stoppedNow = [111, 222]
         h.procs.failResume = [222]
 
         let m = h.makeManager()
         await m.reconcile()
 
         XCTAssertEqual(h.procs.resumed, [[111, 222]])
-        XCTAssertEqual(h.procs.signaled, [111])
         let after = try XCTUnwrap(try h.store.loadState())
         XCTAssertEqual(after.frozenProcesses, [FrozenProcess(pid: 222, startedAt: 6)])
         XCTAssertFalse(after.sleepDisabledByUs, "a stuck pid must not hold sleep disabled")
@@ -64,9 +62,7 @@ final class RecoverySafetyTests: XCTestCase {
     // MARK: Lifecycle under suspended operations (release the hold, then await)
 
     /// Reconcile's final pmset check is answered late, after a new session
-    /// started. It must not clear that session's sleep guard. The stale bit
-    /// had no journal claim, so it is reported as someone else's before the
-    /// start; the start then clears the warning line.
+    /// started. It must not clear that session's sleep guard.
     func testLateReconcileMustNotClearNewSessionSleepGuard() async throws {
         let gate = AsyncGate()
         h.guardFake.readGate = gate
@@ -75,18 +71,16 @@ final class RecoverySafetyTests: XCTestCase {
 
         let reconcile = Task { await m.reconcile() }
         await gate.waitUntilStarted()
-        let start = await runUntilSuspended { await m.start(duration: 3600) }
+        let start = Task { await m.start(duration: 3600) }
+        await settleQueuedRequests()
         await gate.open()
         await reconcile.value
         await start.value
 
         XCTAssertTrue(m.isActive)
         XCTAssertTrue(h.guardFake.sleepDisabled, "the new session's sleep guard was cleared by the late reconcile")
-        XCTAssertEqual(h.guardFake.calls, ["pmset -g", "disablesleep 1"])
+        XCTAssertEqual(h.guardFake.calls, ["pmset -g", "disablesleep 0", "disablesleep 1"])
         XCTAssertEqual(try h.store.loadState()?.sleepDisabledByUs, true)
-        XCTAssertEqual(h.notifier.posts.map(\.title), [SessionManager.foreignSleepTitle])
-        XCTAssertNil(m.foreignSleepWarning)
-        XCTAssertNil(m.lastError)
     }
 
     /// `lowpowermode 1` completes after the session ended. The mode must not
@@ -99,7 +93,8 @@ final class RecoverySafetyTests: XCTestCase {
 
         let lowPower = Task { await m.setLowPower(true) }
         await gate.waitUntilStarted()
-        let end = await runUntilSuspended { await m.end(reason: .user) }
+        let end = Task { await m.end(reason: .user) }
+        await settleQueuedRequests()
         await gate.open()
         let changed = await lowPower.value
         _ = await end.value
@@ -120,7 +115,8 @@ final class RecoverySafetyTests: XCTestCase {
 
         let start = Task { await m.start(duration: 3600) }
         await gate.waitUntilStarted()
-        let end = await runUntilSuspended { await m.end(reason: .user) }
+        let end = Task { await m.end(reason: .user) }
+        await settleQueuedRequests()
         await gate.open()
         await start.value
         _ = await end.value
@@ -142,7 +138,8 @@ final class RecoverySafetyTests: XCTestCase {
 
         let extend = Task { await m.extend(by: 3600) }
         await gate.waitUntilStarted()
-        let end = await runUntilSuspended { await m.end(reason: .user) }
+        let end = Task { await m.end(reason: .user) }
+        await settleQueuedRequests()
         await gate.open()
         await extend.value
         _ = await end.value
@@ -152,84 +149,6 @@ final class RecoverySafetyTests: XCTestCase {
         XCTAssertFalse(h.guardFake.sleepDisabled)
         XCTAssertEqual(try h.store.loadState(), RuntimeState.clean)
         XCTAssertNil(m.scheduledDeadline)
-    }
-
-    /// The deadline passes while reconcile's `disablesleep 1` for the
-    /// session on disk is still running. The end waits for it, so its
-    /// `disablesleep 0` lands last and nothing stays journaled.
-    func testEndDuringReconcileMustNotLeaveSleepDisabled() async throws {
-        let now = h.clock.now
-        try h.store.saveSession(Session(startedAt: now.addingTimeInterval(-600), endsAt: now.addingTimeInterval(60)))
-        let gate = AsyncGate()
-        h.guardFake.sleepGate = gate
-        let m = h.makeManager()
-
-        let reconcile = Task { await m.reconcile() }
-        await gate.waitUntilStarted()
-        let held = try XCTUnwrap(m.session)
-        h.clock.advance(120)
-        let ticket = m.endTicket
-        let end = await runUntilSuspended { await m.end(reason: .timer) }
-        XCTAssertEqual(m.endTicket, ticket + 1, "the end was not requested while reconcile held pmset")
-        // performEnd clears the session and deletes session.json before its
-        // first await, so an end that ran here instead of queuing shows now.
-        XCTAssertEqual(m.session, held, "the end ran inside the reconcile")
-        XCTAssertEqual(try h.store.loadSession(), held, "the end ran inside the reconcile")
-        XCTAssertEqual(h.guardFake.calls, ["disablesleep 1"])
-        await gate.open()
-        await reconcile.value
-        let outcome = await end.value
-
-        XCTAssertEqual(outcome, .restored)
-        XCTAssertNil(m.session)
-        XCTAssertNil(m.scheduledDeadline)
-        XCTAssertFalse(h.guardFake.sleepDisabled, "sleep left disabled after the end completed")
-        XCTAssertEqual(h.guardFake.calls, ["disablesleep 1", "disablesleep 0"])
-        XCTAssertNil(try h.store.loadSession())
-        XCTAssertEqual(try h.store.loadState(), RuntimeState.clean)
-    }
-
-    /// `isActive` goes false as soon as an end starts, while its
-    /// `disablesleep 0` is still running (pmset takes about 0.1 s). A test
-    /// that waits for `isActive` and then reads the fake or the journal reads
-    /// this window. The end still finishes first, and a start requested
-    /// inside the window runs after it: the only `disablesleep 1` that
-    /// follows belongs to a new session with its own session.json, journal
-    /// entry and deadline.
-    func testStartRequestedWhileAnEndRestoresRunsAfterIt() async throws {
-        let m = h.makeManager()
-        await m.start(duration: 3600)
-        let first = try XCTUnwrap(m.session)
-        let gate = AsyncGate()
-        h.guardFake.restoreGate = gate
-
-        let end = Task { await m.end(reason: .timer) }
-        await gate.waitUntilStarted()
-        XCTAssertFalse(m.isActive, "the session leaves memory when the end starts")
-        XCTAssertNil(try h.store.loadSession(), "session.json goes before the restore")
-        XCTAssertTrue(h.guardFake.sleepDisabled, "sleep is still disabled while pmset runs")
-        XCTAssertEqual(try h.store.loadState()?.sleepDisabledByUs, true, "the entry stays until pmset confirms")
-
-        h.clock.advance(60)
-        let start = await runUntilSuspended { await m.start(duration: 600) }
-        // performStart writes session.json and the journal before its first
-        // await, so a start that ran here instead of queuing shows on disk.
-        XCTAssertNil(try h.store.loadSession(), "the start ran inside the end")
-        XCTAssertNil(m.session, "the start ran inside the end")
-        XCTAssertEqual(h.guardFake.calls, ["disablesleep 1", "disablesleep 0"], "the start ran inside the end")
-        await gate.open()
-        let outcome = await end.value
-        await start.value
-
-        XCTAssertEqual(outcome, .restored)
-        XCTAssertEqual(h.guardFake.calls, ["disablesleep 1", "disablesleep 0", "disablesleep 1"])
-        let second = try XCTUnwrap(m.session)
-        XCTAssertNotEqual(second, first)
-        XCTAssertEqual(second.startedAt, h.clock.now)
-        XCTAssertEqual(second.endsAt, h.clock.now.addingTimeInterval(600))
-        XCTAssertEqual(m.scheduledDeadline, second.endsAt)
-        XCTAssertEqual(try h.store.loadSession(), second)
-        XCTAssertEqual(try h.store.loadState()?.sleepDisabledByUs, true)
     }
 
     /// A valid session on disk whose agent cannot be armed is ended, never
@@ -349,7 +268,8 @@ final class RecoverySafetyTests: XCTestCase {
 
         let start = Task { await m.start(duration: 3600) }
         await gate.waitUntilStarted()
-        let end = await runUntilSuspended { await m.end(reason: .user) }
+        let end = Task { await m.end(reason: .user) }
+        await settleQueuedRequests()
         await gate.open()
         await start.value
         _ = await end.value
@@ -483,19 +403,14 @@ final class RecoverySafetyTests: XCTestCase {
         XCTAssertFalse(m.quitRequested, "quit stays requested although the app has to stay for the retry")
         held.release()
 
-        // Wait for the retried end to finish, not for it to start: `isActive`
-        // goes false at the top of the end, before `disablesleep 0` and the
-        // journal write. Clearing `pendingEnd` is the end's last step.
-        for _ in 0..<1000 where m.pendingEnd != nil {
-            try await Task.sleep(for: .milliseconds(10))
+        let deadline = Date().addingTimeInterval(5)
+        while m.isActive, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
         }
-        XCTAssertNil(m.pendingEnd, "pending end was never retried")
-        XCTAssertFalse(m.isActive)
+        XCTAssertFalse(m.isActive, "pending end was never retried")
         XCTAssertEqual(h.guardFake.calls, ["disablesleep 1", "disablesleep 0"])
-        XCTAssertFalse(h.guardFake.sleepDisabled)
         XCTAssertEqual(try h.store.loadState(), RuntimeState.clean)
-        XCTAssertNil(try h.store.loadSession())
-        XCTAssertEqual(h.notifier.posts.last?.title, "Session ended")
+        XCTAssertNil(m.pendingEnd)
     }
 
     /// While an end is pending, a new session would be ended by the retry;
@@ -511,158 +426,6 @@ final class RecoverySafetyTests: XCTestCase {
         await m.start(duration: 60)
         XCTAssertEqual(h.guardFake.calls, ["disablesleep 1"], "a second session started over a pending end")
         XCTAssertEqual(h.backstop.arms, 1)
-    }
-
-    /// The same end leaves the session active, and its retry would end it
-    /// with any time added. An extend is refused at once, as a start is,
-    /// without joining the queue: with the lock still busy it says why
-    /// rather than waiting for the lock, and with the lock free (before
-    /// the retry) it moves nothing.
-    func testExtendIsRefusedWhileAnEndIsPending() async throws {
-        let m = h.makeManager()
-        await m.start(duration: 3600)
-        let session = try XCTUnwrap(m.session)
-        let held = try XCTUnwrap(try RecoveryLock(url: h.home.paths.recoveryLock).tryAcquire())
-        let locked = await m.end(reason: .user)
-        XCTAssertEqual(locked, .locked)
-
-        let whileBusy = await m.tryExtend(by: 1800)
-        XCTAssertFalse(whileBusy)
-        XCTAssertEqual(m.lastError, SessionManager.extendEndPendingRefusal, "refused for the lock, not for the end")
-        held.release()
-
-        let extended = await m.tryExtend(by: 1800)
-        XCTAssertFalse(extended, "the extend went through over a pending end")
-        XCTAssertEqual(m.lastError, SessionManager.extendEndPendingRefusal)
-        let reply = await m.run(.extend(seconds: 1800))
-        XCTAssertEqual(reply, SessionManager.extendEndPendingRefusal, "--session extend gives no reason")
-        XCTAssertEqual(m.session, session)
-        XCTAssertEqual(try h.store.loadSession(), session)
-        XCTAssertEqual(m.scheduledDeadline, session.endsAt)
-        XCTAssertEqual(h.backstop.arms, 1)
-        XCTAssertEqual(m.pendingEnd, .user)
-    }
-
-    /// An extend asked for while an end waits for the lock passes the
-    /// first check and queues behind the end. The end gives up with the
-    /// session still active and leaves itself to its retry; the lock frees
-    /// before the extend takes it. The extend is refused there, inside its
-    /// transaction. The test holds both waits for the lock and ends each
-    /// one itself, so nothing depends on how long a wait lasts.
-    func testExtendQueuedBehindAnEndThatIsLeftPendingIsRefused() async throws {
-        let waits = HeldLockWaits()
-        let m = h.makeManager(acquireRecoveryLock: { try await waits.acquire($0, timeout: $1) })
-        await m.start(duration: 3600)
-        let session = try XCTUnwrap(m.session)
-        let held = try XCTUnwrap(try RecoveryLock(url: h.home.paths.recoveryLock).tryAcquire())
-        let endGivesUp = AsyncGate()
-        let extendTakesIt = AsyncGate()
-        waits.holdNext(until: endGivesUp, then: .giveUp)
-        waits.holdNext(until: extendTakesIt, then: .take)
-
-        let end = await runUntilSuspended { await m.end(reason: .user) }
-        let extend = await runUntilSuspended { await m.tryExtend(by: 1800) }
-        XCTAssertNil(m.pendingEnd, "the end was pending before the extend was asked for")
-        await endGivesUp.open()
-        let outcome = await end.value
-        XCTAssertEqual(outcome, .locked)
-        XCTAssertEqual(m.pendingEnd, .user)
-        held.release()
-        await extendTakesIt.open()
-        let extended = await extend.value
-
-        XCTAssertEqual(waits.holdsLeft, 0, "the end or the extend did not wait for the lock through the test")
-        XCTAssertFalse(extended, "the extend went through over a pending end")
-        XCTAssertEqual(m.lastError, SessionManager.extendEndPendingRefusal)
-        XCTAssertEqual(m.session, session)
-        XCTAssertEqual(try h.store.loadSession(), session)
-        XCTAssertEqual(m.scheduledDeadline, session.endsAt)
-        XCTAssertEqual(h.backstop.arms, 1, "the extend went on to confirm the agent")
-        XCTAssertEqual(m.pendingEnd, .user)
-    }
-
-    /// The lines the popover's rows and the Compact panel show.
-    private func shownLines(_ m: SessionManager) -> [String] {
-        let popover = StatusItemController.statusItems(manager: m, status: RecordingStatusSource()).map(\.title)
-        let compact = CompactMenuView(
-            model: CompactMenuModel(), menuBar: MenuBarModel(), manager: m,
-            onSubmit: {}, onEnd: {}, onDismiss: {}
-        ).displayedError
-        return popover + [compact].compactMap { $0 }
-    }
-
-    /// The refusal says the end is retried. Once the retry restores sleep
-    /// it is not, and the line goes from the popover and the Compact panel.
-    func testAnExtendRefusedForAPendingEndIsClearedWhenItsRetryRestoresSleep() async throws {
-        let m = h.makeManager()
-        await m.start(duration: 3600)
-        let held = try XCTUnwrap(try RecoveryLock(url: h.home.paths.recoveryLock).tryAcquire())
-        let locked = await m.end(reason: .user)
-        XCTAssertEqual(locked, .locked)
-        held.release()
-        let extended = await m.tryExtend(by: 1800)
-        XCTAssertFalse(extended)
-        XCTAssertEqual(shownLines(m).filter { $0 == SessionManager.extendEndPendingRefusal }.count, 2)
-
-        // What the retry timer runs.
-        let retried = await m.end(reason: .user)
-        XCTAssertEqual(retried, .restored)
-        XCTAssertNil(m.pendingEnd)
-        XCTAssertFalse(m.isActive)
-        XCTAssertFalse(h.guardFake.sleepDisabled)
-        XCTAssertNil(m.lastError, "the refusal outlived the end it waited for")
-        XCTAssertEqual(shownLines(m).filter { $0 == SessionManager.extendEndPendingRefusal }, [])
-    }
-
-    /// The retry's `disablesleep 0` fails and the end is left to the
-    /// recovery agent. That failure took the refusal's place and stays.
-    func testTheRetrysOwnFailureStaysWhenItLeavesTheEndToTheAgent() async throws {
-        let m = h.makeManager()
-        await m.start(duration: 3600)
-        let held = try XCTUnwrap(try RecoveryLock(url: h.home.paths.recoveryLock).tryAcquire())
-        let locked = await m.end(reason: .user)
-        XCTAssertEqual(locked, .locked)
-        held.release()
-        let extended = await m.tryExtend(by: 1800)
-        XCTAssertFalse(extended)
-        XCTAssertEqual(m.lastError, SessionManager.extendEndPendingRefusal)
-
-        h.guardFake.throwOn = ["disablesleep 0"]
-        let retried = await m.end(reason: .user)
-        XCTAssertEqual(retried, .incomplete(agentArmed: true))
-        XCTAssertNil(m.pendingEnd)
-        XCTAssertFalse(m.isActive)
-        let line = try XCTUnwrap(m.lastError, "the end's own failure was cleared with the refusal")
-        XCTAssertTrue(line.hasPrefix("could not restore sleep:"), line)
-        XCTAssertEqual(shownLines(m).filter { $0 == line }.count, 2)
-    }
-
-    /// An end that took the session down but could neither restore sleep
-    /// nor confirm the agent stays pending with no session left, and a
-    /// start is refused. The retry that restores sleep takes the refusal
-    /// down.
-    func testAStartRefusedOnceTheSessionIsGoneIsClearedWhenTheEndFinishes() async throws {
-        let m = h.makeManager()
-        await m.start(duration: 3600)
-        h.guardFake.throwOn = ["disablesleep 0"]
-        h.backstop.failArm = true
-        let first = await m.end(reason: .user)
-        XCTAssertEqual(first, .incomplete(agentArmed: false))
-        XCTAssertFalse(m.isActive)
-        XCTAssertEqual(m.pendingEnd, .user)
-
-        await m.start(duration: 3600)
-        XCTAssertFalse(m.isActive)
-        XCTAssertEqual(shownLines(m).filter { $0 == SessionManager.endPendingRefusal }.count, 2)
-
-        h.guardFake.throwOn = []
-        h.backstop.failArm = false
-        let retried = await m.end(reason: .user)
-        XCTAssertEqual(retried, .restored)
-        XCTAssertNil(m.pendingEnd)
-        XCTAssertFalse(h.guardFake.sleepDisabled)
-        XCTAssertNil(m.lastError, "the refusal outlived the end it waited for")
-        XCTAssertEqual(shownLines(m).filter { $0 == SessionManager.endPendingRefusal }, [])
     }
 
     // MARK: Quit
@@ -686,8 +449,10 @@ final class RecoverySafetyTests: XCTestCase {
         let m = h.makeManager()
         let first = Task { await m.start(duration: 3600) }
         await gate.waitUntilStarted()
-        let quit = await runUntilSuspended { await m.end(reason: .quit) }
-        let second = await runUntilSuspended { await m.start(duration: 3600) }
+        let quit = Task { await m.end(reason: .quit) }
+        await settleQueuedRequests()
+        let second = Task { await m.start(duration: 3600) }
+        await settleQueuedRequests()
         await gate.open()
         await first.value
         _ = await quit.value

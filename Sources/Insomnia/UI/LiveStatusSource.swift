@@ -14,16 +14,11 @@ final class LiveStatusSource: StatusSource {
     var lidClosed: Bool { services.status.lidClosed }
     var batteryPercent: Int? { services.status.batteryPercent }
     var isCharging: Bool { services.status.isCharging }
-    var thermalState: ProcessInfo.ThermalState { services.status.thermalState }
     var wifiSSID: String? { services.status.wifiSSID }
     var lastGap: TimeInterval? { services.status.lastGap }
     var frozenCount: Int { services.status.frozenCount }
     var dockerPaused: Bool { services.status.dockerPaused }
-    var throttledBrowsers: [ThrottledBrowser] { services.status.throttledBrowsers }
-    var relaunchProblems: [String] {
-        services.status.relaunchProblems.sorted { $0.key < $1.key }.map(\.value)
-    }
-    var hotspotPasswordReport: HotspotPasswordReport? { services.status.hotspotPasswordReport }
+    var throttledBrowsers: [String] { services.status.throttledBrowsers }
     var locationPermission: LocationPermission { services.locationPermission }
 
     func refreshOnDemand() {
@@ -40,17 +35,17 @@ final class LiveStatusSource: StatusSource {
         services.instantWatts()
     }
 
-    func batteryTimeRemaining() -> BatteryTimeRemaining? {
-        PowerMonitor.readTimeRemaining()
-    }
-
-    func instantThermalState() -> ProcessInfo.ThermalState {
-        ProcessInfo.processInfo.thermalState
-    }
-
-    func relaunchUnthrottled(_ browser: ThrottledBrowser) {
-        Task { @MainActor [services] in
-            await services.relaunchUnthrottled(browser)
+    func relaunchUnthrottled(_ name: String) {
+        guard let bundleID = Self.bundleID(forDisplayName: name, in: services.status.browsers) else {
+            Log.error("relaunch: no bundle id for browser named \(name)")
+            return
         }
+        Task { @MainActor [services] in
+            await services.relaunchUnthrottled(bundleID)
+        }
+    }
+
+    static func bundleID(forDisplayName name: String, in browsers: [BrowserStatus]) -> String? {
+        browsers.first { $0.name == name }?.bundleId
     }
 }

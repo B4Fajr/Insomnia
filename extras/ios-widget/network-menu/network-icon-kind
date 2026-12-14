@@ -1,0 +1,20 @@
+#!/bin/zsh
+set -eu
+root=${0:A:h}
+export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+m="$root/match-wifi-menu"
+region="$("$m" region)"
+d="$(mktemp -d /tmp/insomnia-network-kind.XXXXXX)"
+trap 'rm -f "$d/bar.png"; rmdir "$d"' EXIT
+"$root/peekaboo" see --mode area --region "$region" --no-elements --path "$d/bar.png" --timeout 1800 >/dev/null 2>&1
+wifi=0; hotspot=0
+for template in "$root"/WiFiMenuTemplate*.png(N); do
+  if "$m" "$template" "$d/bar.png" >/dev/null; then wifi=1; break; fi
+done
+for template in "$root"/HotspotMenuTemplate*.png(N); do
+  if "$m" "$template" "$d/bar.png" >/dev/null; then hotspot=1; break; fi
+done
+if (( wifi && !hotspot )); then print wifi
+elif (( hotspot && !wifi )); then print hotspot
+else print unknown
+fi

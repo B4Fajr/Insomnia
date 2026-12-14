@@ -2,11 +2,11 @@
 
 See how much time is left without opening your Mac. The open eye means the session is active. The closed eye means it’s off.
 
-- **↻** gets the latest time from the Mac.
-- **+** adds an hour to a running session, up to Insomnia’s normal limit.
-- **−** removes an hour. If less than an hour is left, the session ends.
+- Tap the countdown to refresh. **−** at bottom left and **+** at bottom right adjust the session by one hour.
+- Wi-Fi and Personal Hotspot have distinct icons. The battery toggles Low Power Mode on battery power; the leaf marks when it is enabled.
+- Cleanup shows **?** before running, then a temporary **✓** after it succeeds.
 
-No VPN or port forwarding. The Mac connects out to a Cloudflare Worker over a secure WebSocket. The iPhone uses HTTPS. The Mac still has to be awake, online, and signed in. iOS decides when automatic refresh runs; use **↻** if you need the latest time now.
+The Mac connects to your own Cloudflare Worker over a secure WebSocket. No VPN or port forwarding. iOS manages automatic refresh timing.
 
 ## Set it up
 
@@ -36,9 +36,9 @@ You’ll need a build from this fork, Node.js 22 or later on the Mac, a Cloudfla
 
    If Insomnia isn’t in `/Applications`, pass its path as a second argument to `setup.mjs`, for example `"$HOME/Applications/Insomnia.app"`. The agent starts again at login.
 
-4. Copy the generated `Insomnia Timer Relay.js` from `~/Library/Application Support/Insomnia Relay/` into your iPhone’s **Scriptable** folder using Files. Long-press the Scriptable Home Screen widget, tap **Edit Widget**, and select **Insomnia Timer Relay**. Choose **Run Script** if presented with an interaction setting. Test **↻** with a session running.
+4. Copy the generated `Insomnia Timer Relay.js` from `~/Library/Application Support/Insomnia Widget/relay/` into your iPhone’s **Scriptable** folder using Files. Long-press the Scriptable Home Screen widget, tap **Edit Widget**, and select **Insomnia Timer Relay**. Choose **Run Script** if presented with an interaction setting. Tap the countdown to test with a session running.
 
-The generated script contains the phone access key. Keep it private. The repo contains templates, not a shared relay or private config. The Mac only accepts timer reads and fixed one-hour adjustments, not arbitrary commands.
+The generated script contains the phone access key. Keep it private. The repo contains templates, not a shared relay or private config. The relay accepts only predefined actions. Do not share access keys or generated configuration.
 
 ### Switching from the old setup
 
@@ -48,4 +48,9 @@ Select the new script in the existing widget. After verifying it, you can unload
 
 - **Wi-Fi slash:** the Mac didn’t answer. Check that it’s awake and the relay agent is running. The widget may still display the last known countdown.
 - **No controls:** use a Scriptable build with interactive widget button support.
-- **No time change after a tap:** tap **↻** first to see whether the request landed before retrying.
+- **No time change after a tap:** tap the countdown first to see whether the request landed before retrying.
+
+
+### Optional Mac integrations
+
+This snapshot is not a turnkey installer for the optional helpers. The timer relay can run without them. Manual network switching requires the separate signed **Insomnia Network Switch.app**, macOS Accessibility approval, and, for the menu-bar detection fallback, Peekaboo with Screen Recording approval and a local build of `network-menu/MatchWifiMenu.swift`. Wi-Fi status additionally uses a location-authorized status helper. Cleanup uses a separate local `focus-mode` helper. Low Power Mode requires the Mac-side permission to change the battery setting. Missing helpers or permissions may leave their controls unavailable. No approved helper binaries, personal network settings, or credentials are included.

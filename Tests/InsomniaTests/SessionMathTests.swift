@@ -69,10 +69,10 @@ final class SessionMathTests: XCTestCase {
     }
 
     func testNextMinuteBoundary() {
-        let d = Date(timeIntervalSinceReferenceDate: 1234.5)
-        XCTAssertEqual(SessionMath.nextMinuteBoundary(after: d).timeIntervalSinceReferenceDate, 1260)
-        let exact = Date(timeIntervalSinceReferenceDate: 1260)
-        XCTAssertEqual(SessionMath.nextMinuteBoundary(after: exact).timeIntervalSinceReferenceDate, 1320)
+        let deadline = Date(timeIntervalSinceReferenceDate: 1243.5)
+        let boundary = deadline.addingTimeInterval(-60)
+        XCTAssertEqual(SessionMath.nextMinuteBoundary(after: boundary.addingTimeInterval(-0.1), relativeTo: deadline), boundary)
+        XCTAssertEqual(SessionMath.nextMinuteBoundary(after: boundary, relativeTo: deadline), deadline)
     }
 
     func testNextSecondBoundary() {
@@ -93,84 +93,42 @@ final class SessionMathTests: XCTestCase {
         XCTAssertEqual(CountdownShape(initialDuration: 30 * 86400), .days)
     }
 
-    func testCountdownDaysShapeDropsDaysOnceUnderTwentyFourHours() {
+    func testCountdownDaysShapeDropsDaysWhenRoundedTimeIsUnderTwentyFourHours() {
         let two = 2 * 86400 + 3 * 3600 + 4 * 60 + 7
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: TimeInterval(two), shape: .days), "2d 3:04:07")
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 86400, shape: .days), "1d 0:00:00")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: TimeInterval(two), shape: .days), "2d 3:05")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 86400, shape: .days), "1d 0:00")
         // Rollover: the day component goes away for good, hours stay unpadded.
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 86399, shape: .days), "23:59:59")
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 4 * 60 + 7, shape: .days), "0:04:07")
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 0, shape: .days), "0:00:00")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 86340, shape: .days), "23:59")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 4 * 60 + 7, shape: .days), "0:05")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 0, shape: .days), "0:00")
     }
 
     func testCountdownHoursShapeStaysWideUnderAnHour() {
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 4 * 3600, shape: .hours), "4:00:00")
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 2 * 3600 + 14 * 60 + 5, shape: .hours), "2:14:05")
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 4 * 60 + 7, shape: .hours), "0:04:07")
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 9, shape: .hours), "0:00:09")
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 0, shape: .hours), "0:00:00")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 4 * 3600, shape: .hours), "4:00")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 2 * 3600 + 14 * 60 + 5, shape: .hours), "2:15")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 4 * 60 + 7, shape: .hours), "0:05")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 9, shape: .hours), "0:01")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 0, shape: .hours), "0:00")
     }
 
     func testCountdownMinutesShapeIsAlwaysTwoDigitMinutes() {
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 30 * 60, shape: .minutes), "30:00")
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 4 * 60 + 7, shape: .minutes), "04:07")
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 9, shape: .minutes), "00:09")
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 0, shape: .minutes), "00:00")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 30 * 60, shape: .minutes), "30m")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 4 * 60 + 7, shape: .minutes), "05m")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 9, shape: .minutes), "01m")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 0, shape: .minutes), "00m")
     }
 
     func testCountdownFloorsAtZero() {
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: -5, shape: .days), "0:00:00")
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: -5, shape: .hours), "0:00:00")
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: -5, shape: .minutes), "00:00")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: -5, shape: .days), "0:00")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: -5, shape: .hours), "0:00")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: -5, shape: .minutes), "00m")
     }
 
-    func testCountdownRoundsPartialSecondsUp() {
-        // A fresh session opens on the full duration, not one second short.
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 1799.4, shape: .minutes), "30:00")
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 3599.01, shape: .hours), "1:00:00")
+    func testCountdownRoundsPartialMinutesUp() {
+        // A fresh session opens on the full duration, not one minute short.
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 1799.4, shape: .minutes), "30m")
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 3599.01, shape: .hours), "1:00")
         // Only reads all-zeros once the deadline is actually reached.
-        XCTAssertEqual(SessionMath.formatCountdown(remaining: 0.3, shape: .hours), "0:00:01")
-    }
-
-    // MARK: End time
-
-    /// Friday 2027-01-15 08:00 UTC, read in a fixed calendar and locale so the
-    /// text does not depend on the machine running the test.
-    private var utc: Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC")!
-        return calendar
-    }
-
-    private func endTime(after offset: TimeInterval, locale: String = "en_GB") -> String {
-        SessionMath.formatEndTime(t0.addingTimeInterval(offset), now: t0, calendar: utc, locale: Locale(identifier: locale))
-    }
-
-    func testEndTimeReadsTheClockTimeToday() {
-        XCTAssertEqual(endTime(after: 9 * 3600 + 40 * 60), "17:40")
-        XCTAssertEqual(endTime(after: 9 * 3600 + 40 * 60 + 59), "17:40", "seconds are not shown")
-    }
-
-    func testEndTimeAddsTheWeekdayWhenItIsNotToday() {
-        XCTAssertEqual(endTime(after: 19 * 3600), "Sat 03:00")
-        XCTAssertEqual(endTime(after: 6 * 86400 + 9 * 3600 + 40 * 60), "Thu 17:40")
-    }
-
-    func testEndTimeAddsTheDateOnceTheWeekdayWouldBeAmbiguous() {
-        XCTAssertEqual(endTime(after: 7 * 86400 + 9 * 3600 + 40 * 60), "22 Jan at 17:40")
-    }
-
-    func testEndTimeFollowsTheTwelveHourLocale() {
-        let text = endTime(after: 9 * 3600 + 40 * 60, locale: "en_US").replacingOccurrences(of: "\u{202F}", with: " ")
-        XCTAssertEqual(text, "5:40 PM")
-    }
-
-    func testCountdownTextFollowsTheStyle() {
-        let end = t0.addingTimeInterval(4 * 3600)
-        XCTAssertEqual(SessionMath.countdownText(endsAt: end, shape: .hours, style: .remaining, now: t0), "4:00:00")
-        XCTAssertEqual(
-            SessionMath.countdownText(endsAt: end, shape: .hours, style: .endTime, now: t0, calendar: utc, locale: Locale(identifier: "en_GB")),
-            "12:00"
-        )
+        XCTAssertEqual(SessionMath.formatCountdown(remaining: 0.3, shape: .hours), "0:01")
     }
 }
